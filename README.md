@@ -265,6 +265,8 @@ Ejemplo de `config.json` para probar los flujos sin realizar envíos:
 - **`blockedChats`**: impide enviar a los JIDs indicados.
 - **`sendRateLimitPerMinute`**: limita la frecuencia de envío.
 
+`WACON_PORT` sustituye a `daemonPort` y `WACON_BIND_HOST` cambia la interfaz en la que escucha el daemon (por defecto `127.0.0.1`). La imagen Docker los fija por ti; fuera de un contenedor no suele hacer falta tocarlos.
+
 ### Integraciones opcionales
 
 | Integración | Configuración | Uso |
@@ -293,6 +295,17 @@ Terminal / cliente MCP
 El daemon comparte una sesión entre clientes, escucha en `127.0.0.1` y requiere un token de acceso. Los mensajes, perfiles y análisis se almacenan localmente. Al conectar un agente o habilitar un servicio externo, el contenido solicitado puede ser procesado por ese cliente o proveedor.
 
 Las credenciales de WhatsApp se guardan en el directorio `auth/` sin cifrado adicional de Wacon. Protege ese directorio y no lo incluyas en repositorios ni archivos compartidos.
+
+## Despliegue para varios usuarios
+
+Wacon se puede servir a muchas personas desde un servidor: cada usuario es un *tenant* con su propio contenedor, su propia sesión de WhatsApp, su propio volumen de datos y su propio puerto. La imagen oficial se construye desde este repositorio y un tenant se crea con un comando:
+
+```bash
+docker build -t wacon:local .
+deploy/wacon-tenant create ana && deploy/wacon-tenant wait ana && deploy/wacon-tenant login ana
+```
+
+La guía [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) explica cómo escalar de 1 a N tenants, qué significa que un tenant esté sano, quién custodia las credenciales de cada usuario, los límites de recursos y la operación diaria (actualizar, copias de seguridad, borrar).
 
 ## Diagnóstico
 

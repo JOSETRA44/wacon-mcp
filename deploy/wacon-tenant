@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# Provisioning de tenants de Wacon: un tenant = un contenedor con su daemon, su
+# cuenta de WhatsApp, su volumen /data (WACON_HOME) y su puerto en el host.
+# Guía completa: docs/DEPLOYMENT.md
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+COMPOSE_FILE="$SCRIPT_DIR/tenant/compose.yaml"
+TENANTS_DIR="${WACON_TENANTS_DIR:-$SCRIPT_DIR/../tenants}"
+PORT_BASE="${WACON_PORT_BASE:-18000}"
+
+usage() {
+  cat <<'EOF'
+Uso: wacon-tenant <orden> [argumentos]
+
+  create <id> [--port N] [--no-start]  Registra un tenant nuevo y lo arranca
+  start <id>                           Arranca (o recrea) el contenedor
+  stop <id>                            Lo detiene; conserva datos y sesión
+  restart <id>                         Lo reinicia
+  status [<id>]                        Estado de todos, o detalle de uno
+  wait <id> [segundos]                 Espera a que esté sano (por defecto 120 s)
+  login <id>                           Muestra el QR para vincular WhatsApp
+  token <id>                           Imprime el token de la API del tenant
+  logs <id>                            Sigue el log del daemon
+  delete <id> --yes                    Borra contenedor, volumen y registro
+  list                                 Lista los tenants registrados
+
+Variables: WACON_TENANTS_DIR (registro, por defecto ./tenants junto a deploy/),
+WACON_PORT_BASE (primer puerto, 18000), WACON_IMAGE (wacon:local) y los límites
+WACON_CPUS, WACON_MEMORY, WACON_TMP_SIZE, WACON_PIDS, WACON_LOG_SIZE,
+WACON_BIND_ADDR, WACON_HEALTH_INTERVAL, que `create` copia al tenant.env.
+EOF
+}
+
+die() {
+  echo "wacon-tenant: $*" >&2
+  exit 1
+}
+
+# Ids cortos y seguros: forman el nombre del contenedor, del volumen y de una
+# carpeta que `delete` borra.
+check_id() {
+  [[ "${1:-}" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || die "id de tenant inválido: '${1:-}' (minúsculas, cifras y guiones; máx. 40)"
+}
+
+tenant_dir() { echo "$TENANTS_DIR/$1"; }
+env_file() { echo "$TENANTS_DIR/$1/tenant.env"; }
+
+require_tenant() {
+  check_id "$1"
+  [[ -f "$(env_file "$1")" ]] || die "no existe el tenant '$1' (créalo con: wacon-tenant create $1)"
+}
+
+compose() {
+  local id="$1"
+  shift
+  docker compose -f "$COMPOSE_FILE" --env-file "$(env_file "$id")" -p "wacon-$id" "$@"
+}
+
+used_ports() {
+  local f
+  for f in "$TENANTS_DIR"/*/tenant.env; do
+    [[ -f "$f" ]] || continue
+    sed -n 's/^WACON_TENANT_PORT=//p' "$f"
+  done | sort -n
+}
+
+next_free_port() {
+  local port="$PORT_BASE" used
+  while read -r used; do
+    [[ -z "$used" ]] && continue
+    ((used < port)) && continue
+    ((used == port)) && port=$((port + 1)) || break
+  done < <(used_ports)
+  echo "$port"
+}
+
+cmd_create() {
+  local id="${1:-}" port="" start=1
+  check_id "$id"
+  shift
+  while (($#)); do
+    case "$1" in
+      --port) port="${2:-}"; shift 2 ;;
+      --no-start) start=0; shift ;;
+      *) die "opción desconocida: $1" ;;
+    esac
+  done
+  [[ -e "$(tenant_dir "$id")" ]] && die "el tenant '$id' ya existe"
+  if [[ -n "$port" ]]; then
+    [[ "$port" =~ ^[0-9]+$ ]] && ((port >= 1 && port <= 65535)) || die "puerto inválido: $port"
+    grep -qx "$port" <<<"$(used_ports)" && die "el puerto $port ya lo usa otro tenant"
+  else
+    port="$(next_free_port)"
+  fi
+
+  umask 077
+  mkdir -p "$(tenant_dir "$id")"
+  cat >"$(env_file "$id")" <<EOF
+# Tenant $id: creado $(date -u +%Y-%m-%dT%H:%M:%SZ). Editar y luego: wacon-tenant start $id
+WACON_TENANT=$id
+WACON_TENANT_PORT=$port
+WACON_IMAGE=${WACON_IMAGE:-wacon:local}
+WACON_BIND_ADDR=${WACON_BIND_ADDR:-127.0.0.1}
+WACON_CPUS=${WACON_CPUS:-0.5}
+WACON_MEMORY=${WACON_MEMORY:-512m}
+WACON_TMP_SIZE=${WACON_TMP_SIZE:-256m}
+WACON_PIDS=${WACON_PIDS:-256}
+WACON_LOG_SIZE=${WACON_LOG_SIZE:-10m}
+WACON_HEALTH_INTERVAL=${WACON_HEALTH_INTERVAL:-30s}
+EOF
+  echo "tenant '$id' registrado en el puerto $port ($(env_file "$id"))"
+  if ((start)); then
+    cmd_start "$id"
+    echo "siguiente paso: wacon-tenant wait $id && wacon-tenant login $id"
+  fi
+}
+
+cmd_start() { require_tenant "$1"; compose "$1" up -d; }
+cmd_stop() { require_tenant "$1"; compose "$1" stop; }
+cmd_restart() { require_tenant "$1"; compose "$1" restart; }
+cmd_logs() { require_tenant "$1"; compose "$1" logs -f --tail 200; }
+
+container_health() {
+  docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}' "wacon-$1" 2>/dev/null || echo "ausente -"
+}
+
+cmd_wait() {
+  require_tenant "$1"
+  local id="$1" timeout="${2:-120}" waited=0 health
+  while ((waited < timeout)); do
+    health="$(container_health "$id")"
+    if [[ "$health" == "running healthy" ]]; then
+      echo "tenant '$id' sano"
+      return 0
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+  die "tenant '$id' no está sano tras ${timeout}s (estado: $health). Mira: wacon-tenant status $id"
+}
+
+cmd_status() {
+  if [[ -n "${1:-}" ]]; then
+    require_tenant "$1"
+    local id="$1"
+    echo "tenant:     $id"
+    echo "puerto:     $(sed -n 's/^WACON_TENANT_PORT=//p' "$(env_file "$id")")"
+    echo "contenedor: $(container_health "$id")"
+    echo "salud:      $(docker exec "wacon-$id" node /app/deploy/healthcheck.mjs 2>/dev/null || true)"
+    echo "disco:      $(docker exec "wacon-$id" du -sh /data 2>/dev/null | cut -f1 || echo '?')"
+    return 0
+  fi
+  printf '%-24s %-6s %-10s %s\n' TENANT PUERTO ESTADO SALUD
+  local f id
+  for f in "$TENANTS_DIR"/*/tenant.env; do
+    [[ -f "$f" ]] || continue
+    id="$(sed -n 's/^WACON_TENANT=//p' "$f")"
+    # shellcheck disable=SC2046
+    printf '%-24s %-6s %-10s %s\n' "$id" "$(sed -n 's/^WACON_TENANT_PORT=//p' "$f")" $(container_health "$id")
+  done
+}
+
+cmd_list() {
+  local f
+  for f in "$TENANTS_DIR"/*/tenant.env; do
+    [[ -f "$f" ]] && sed -n 's/^WACON_TENANT=//p' "$f"
+  done
+  return 0
+}
+
+cmd_login() { require_tenant "$1"; docker exec -it "wacon-$1" wacon login; }
+
+cmd_token() {
+  require_tenant "$1"
+  docker exec "wacon-$1" node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync("/data/daemon.json","utf8")).token + "\n")'
+}
+
+cmd_delete() {
+  require_tenant "$1"
+  [[ "${2:-}" == "--yes" ]] || die "delete borra la sesión de WhatsApp y todos los datos de '$1'. Repite con --yes para confirmar"
+  # down -v solo toca recursos del proyecto wacon-<id>: los demás tenants no se ven afectados.
+  compose "$1" down -v --remove-orphans
+  rm -rf -- "$(tenant_dir "$1")"
+  echo "tenant '$1' borrado"
+}
+
+main() {
+  local cmd="${1:-}"
+  (($#)) && shift
+  case "$cmd" in
+    create) cmd_create "$@" ;;
+    start | stop | restart | logs | login | token) [[ -n "${1:-}" ]] || die "falta el id del tenant"; "cmd_$cmd" "$1" ;;
+    wait) [[ -n "${1:-}" ]] || die "falta el id del tenant"; cmd_wait "$@" ;;
+    status) cmd_status "${1:-}" ;;
+    delete) [[ -n "${1:-}" ]] || die "falta el id del tenant"; cmd_delete "$@" ;;
+    list) cmd_list ;;
+    -h | --help | help | "") usage ;;
+    *) usage >&2; exit 1 ;;
+  esac
+}
+
+main "$@"

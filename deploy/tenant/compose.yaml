@@ -1,0 +1,50 @@
+# Plantilla de UN tenant de Wacon. No se edita: cada tenant tiene su archivo
+# de variables (tenant.env) y `deploy/wacon-tenant` lo usa así:
+#
+#   docker compose -f deploy/tenant/compose.yaml --env-file tenants/<id>/tenant.env up -d
+#
+# Cada tenant es un proyecto compose distinto (wacon-<id>): su propio
+# contenedor, su propia red y su propio volumen. Ver docs/DEPLOYMENT.md.
+
+name: wacon-${WACON_TENANT:?falta WACON_TENANT}
+
+services:
+  wacon:
+    image: ${WACON_IMAGE:-wacon:local}
+    container_name: wacon-${WACON_TENANT}
+    restart: unless-stopped
+    init: true
+    ports:
+      # Solo loopback por defecto: el daemon exige token en /rpc y /mcp, pero
+      # no tiene TLS. Para exponerlo fuera, ponlo detrás de un proxy con TLS.
+      - "${WACON_BIND_ADDR:-127.0.0.1}:${WACON_TENANT_PORT:?falta WACON_TENANT_PORT}:8317"
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=${WACON_TMP_SIZE:-256m},mode=1777
+    cpus: ${WACON_CPUS:-0.5}
+    mem_limit: ${WACON_MEMORY:-512m}
+    memswap_limit: ${WACON_MEMORY:-512m}
+    pids_limit: ${WACON_PIDS:-256}
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: ${WACON_LOG_SIZE:-10m}
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "node", "/app/deploy/healthcheck.mjs"]
+      interval: ${WACON_HEALTH_INTERVAL:-30s}
+      timeout: 6s
+      start_period: 60s
+      retries: 3
+    labels:
+      wacon.tenant: ${WACON_TENANT}
+
+volumes:
+  data:
+    labels:
+      wacon.tenant: ${WACON_TENANT}

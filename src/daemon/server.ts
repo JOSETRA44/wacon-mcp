@@ -9,6 +9,7 @@ import { buildMcpServer } from "../mcp/server.js";
 import { writeDaemonInfo, clearDaemonInfo, newToken } from "./lifecycle.js";
 import { AUTH_DIR, ensureDirs } from "../core/paths.js";
 import { readSelfIdentity } from "../core/auth-state.js";
+import { evaluateHealth, listenAddress } from "./health.js";
 
 const RPC_METHODS = new Set<keyof WaconApi>([
   "status",
@@ -92,26 +93,38 @@ const RPC_METHODS = new Set<keyof WaconApi>([
 export async function runDaemon(): Promise<void> {
   ensureDirs();
   const config = loadConfig();
+  const { host, port } = listenAddress(config.daemonPort);
   const store = new Store();
   const connection = new WhatsAppConnection(store);
   const service = new WaconService(store, connection);
-  const api = localApi(service, { port: config.daemonPort, pid: process.pid });
+  const api = localApi(service, { port, pid: process.pid });
   const token = newToken();
 
   const app = express();
   app.use(express.json({ limit: "2mb" }));
 
-  // Health is intentionally public (loopback-only anyway): the spawner needs
-  // it to detect a live daemon even when its token file is stale.
+  // Health is intentionally public: the spawner needs it to detect a live
+  // daemon even when its token file is stale, and a container healthcheck has
+  // no token. It reveals no messages, only whether the daemon works. Always
+  // 200 while the process answers (the CLI treats non-200 as "dead, respawn");
+  // `healthy` says whether it actually works.
   app.get("/health", (_req, res) => {
-    res.json({ ok: true, state: connection.state, pid: process.pid });
+    res.json(
+      evaluateHealth({
+        connectionState: connection.state,
+        probeStore: () => store.setMeta("health.probe", String(Date.now())),
+        ingest: connection.ingest.stats(),
+        lastAuthError: connection.lastAuthError,
+        pid: process.pid,
+      })
+    );
   });
 
   app.use((req, res, next) => {
     const header = req.headers.authorization ?? "";
     const provided = header.startsWith("Bearer ") ? header.slice(7) : (req.headers["x-wacon-token"] as string | undefined);
     if (provided !== token) {
-      res.status(401).json({ error: "Invalid or missing Wacon token. Read it from ~/.wacon/daemon.json" });
+      res.status(401).json({ error: "Invalid or missing Wacon token. Read it from daemon.json in WACON_HOME (default ~/.wacon)" });
       return;
     }
     next();
@@ -167,14 +180,13 @@ export async function runDaemon(): Promise<void> {
     res.status(405).json({ error: "Stateless MCP server: use POST" });
   });
 
-  const port = config.daemonPort;
   await new Promise<void>((resolve, reject) => {
-    const server = app.listen(port, "127.0.0.1", () => resolve());
+    const server = app.listen(port, host, () => resolve());
     server.on("error", reject);
   });
 
   writeDaemonInfo({ port, token, pid: process.pid, startedAt: new Date().toISOString() });
-  console.log(`[wacon] daemon listening on 127.0.0.1:${port}`);
+  console.log(`[wacon] daemon listening on ${host}:${port}`);
 
   const shutdown = async () => {
     clearDaemonInfo();

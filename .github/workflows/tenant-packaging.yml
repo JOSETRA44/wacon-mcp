@@ -1,0 +1,26 @@
+name: Tenant packaging
+
+# Builds the official image and runs the multi-tenant end-to-end test with
+# real Docker: two isolated tenants, healthcheck, restart, persistence and
+# deletion. Test tenants only: no WhatsApp session, nothing is sent, and the
+# image is never pushed to a registry.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t wacon:e2e .
+      - name: Image facts
+        run: |
+          docker image inspect wacon:e2e --format 'size={{.Size}} user={{.Config.User}} healthcheck={{json .Config.Healthcheck.Test}}'
+          docker run --rm --entrypoint wacon wacon:e2e --version
+      - name: Multi-tenant end-to-end
+        run: WACON_IMAGE=wacon:e2e deploy/e2e-tenants.sh
