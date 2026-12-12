@@ -8,6 +8,7 @@ import { loadConfig } from "./config.js";
 import { readPersona, isTemplateBody } from "../memory/persona.js";
 import { WACON_HOME } from "./paths.js";
 import { findFfmpeg } from "../media/voice.js";
+import { describeHistorySync, readHistorySync, type HistorySyncState } from "./sync-state.js";
 
 export type CheckStatus = "ok" | "warn" | "fail";
 
@@ -248,6 +249,12 @@ export function checkAuthWrites(lastAuthError: string | null): CheckResult {
   };
 }
 
+/** Did the WhatsApp history sync finish, or did it stop halfway? */
+export function checkHistorySync(state: HistorySyncState | null, now = Date.now()): CheckResult {
+  const v = describeHistorySync(state, now);
+  return { name: "Sincronización de historial", status: v.level, detail: v.detail, fix: v.fix };
+}
+
 export interface DoctorInputs {
   connectionState: ConnectionState;
   store: Store;
@@ -274,6 +281,13 @@ export function runDoctor(inputs: DoctorInputs): DoctorReport {
     checks.push({ name: "Base de datos local", status: "ok", detail: `${stats.messages} mensajes, ${stats.chats} chats` });
   } catch (err) {
     checks.push({ name: "Base de datos local", status: "fail", detail: err instanceof Error ? err.message : String(err), fix: "La DB SQLite puede estar corrupta; revisa ~/.wacon/wacon.db" });
+  }
+
+  // History sync: finished, still running, or stalled halfway
+  try {
+    checks.push(checkHistorySync(readHistorySync(inputs.store)));
+  } catch (err) {
+    checks.push({ name: "Sincronización de historial", status: "warn", detail: `no se pudo leer el estado: ${err instanceof Error ? err.message : String(err)}` });
   }
 
   // Daemon: liveness, staleness and the zombie pattern

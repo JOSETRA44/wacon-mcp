@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { freeDiskBytes } from "./auth-state.js";
 import { classifyLink, extractUrls, patternsFor, type LinkKind } from "./links.js";
 import { runDoctor, type DoctorReport } from "./doctor.js";
+import { describeHistorySync, readHistorySync, type HistorySyncState } from "./sync-state.js";
 import { ProactiveScheduler } from "./scheduler.js";
 import { AnalysisRunner, type AnalysisScope, type AnalysisJob } from "../analysis/runner.js";
 import { extractFacts, extractActionables } from "../analysis/extractors.js";
@@ -54,6 +55,8 @@ export interface StatusInfo {
   activeWatches: number;
   cursor: number;
   stats: { chats: number; contacts: number; messages: number; outgoing: number };
+  /** Where the WhatsApp history sync stands (null: never recorded). */
+  sync: (HistorySyncState & { verdict: string; detail: string }) | null;
 }
 
 export interface LinkHit {
@@ -144,7 +147,15 @@ export class WaconService {
       activeWatches: this.watch.activeSessions().length,
       cursor: this.watch.cursor,
       stats: this.store.stats(),
+      sync: this.historySync(),
     };
+  }
+
+  private historySync(): StatusInfo["sync"] {
+    const state = readHistorySync(this.store);
+    if (!state) return null;
+    const { verdict, detail } = describeHistorySync(state);
+    return { ...state, verdict, detail };
   }
 
   qr(): { state: ConnectionState; qr: string | null } {
