@@ -1,0 +1,11 @@
+.git
+.github
+node_modules
+dist
+tests
+wacon-docs
+docs
+tenants
+*.tgz
+*.log
+.release-check
