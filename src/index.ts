@@ -111,6 +111,11 @@ program
       const sync = s.sync ? s.sync.detail : "sin registro";
       const syncColor = s.sync?.verdict === "complete" && !s.sync.failed ? pc.green : s.sync?.verdict === "in_progress" ? pc.cyan : pc.yellow;
       console.log(`sync:      ${syncColor(sync)}`);
+      if (s.ingest) {
+        const q = s.ingest;
+        const line = `${q.pending > 0 ? `${q.pending} pendientes de guardar` : "al día"}${q.failed ? `, ${q.failed} sin guardar (ver errores)` : ""}${q.stalls ? `, se llenó ${q.stalls}×` : ""}`;
+        console.log(`ingesta:   ${q.failed ? pc.yellow(line) : q.pending > 0 ? pc.cyan(line) : pc.green(line)}`);
+      }
       console.log(pc.dim(`home:      ${WACON_HOME}`));
     } catch (err) {
       die(err);

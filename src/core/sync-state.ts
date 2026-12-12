@@ -113,10 +113,15 @@ export const SYNC_STALL_MS = 10 * 60_000;
 /**
  * One verdict for status and doctor: did the history sync finish, is it
  * still running, or did it stop halfway?
+ *
+ * `pending` is what the ingest queue has received but not yet written. The
+ * record only moves when a batch is actually stored, so while items wait the
+ * sync is still being saved — not stalled, however old its last batch.
  */
 export function describeHistorySync(
   state: HistorySyncState | null,
-  now = Date.now()
+  now = Date.now(),
+  pending = 0
 ): { level: "ok" | "warn"; verdict: "complete" | "in_progress" | "stalled" | "paused" | "unknown"; detail: string; fix?: string } {
   const retry = "Deja el daemon conectado con el teléfono en línea; si no avanza, `wacon login` vuelve a vincular y repite la sincronización.";
   if (!state) {
@@ -147,6 +152,10 @@ export function describeHistorySync(
   }
   if (state.status === "paused") {
     return { level: "warn", verdict: "paused", detail: `a medias: WhatsApp dejó de enviar lotes en ${phase} (${counts})`, fix: retry };
+  }
+  const queued = pending > 0 ? `; ${pending} pendientes de guardar` : "";
+  if (pending > 0) {
+    return { level: "ok", verdict: "in_progress", detail: `en curso: ${phase} (${counts}${queued})` };
   }
   if (now - state.updatedAt > SYNC_STALL_MS) {
     return { level: "warn", verdict: "stalled", detail: `a medias: ${phase}, último lote hace ${ago(state.updatedAt)} (${counts})`, fix: retry };

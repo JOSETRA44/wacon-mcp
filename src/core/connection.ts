@@ -22,6 +22,7 @@ import { AUTH_DIR, ensureDirs } from "./paths.js";
 import { useWaconAuthState } from "./auth-state.js";
 import type { Store, MessageRow, MediaRow } from "./store.js";
 import { applyHistoryChunk, applyHistoryStatus, readHistorySync, writeHistorySync } from "./sync-state.js";
+import { IngestQueue, type IngestLimits } from "./ingest-queue.js";
 
 const MEDIA_KINDS = ["image", "audio", "video", "document", "sticker"] as const;
 export type MediaKind = (typeof MEDIA_KINDS)[number];
@@ -170,8 +171,19 @@ export class WhatsAppConnection extends EventEmitter<ConnectionEvents> {
   private recentMessages = new Map<string, WAMessage>();
   private static readonly RECENT_LIMIT = 200;
 
-  constructor(private store: Store) {
+  /**
+   * Everything the socket delivers is written through here, off the socket's
+   * path: handlers only enqueue, so a huge history batch can no longer hold up
+   * credential saves and connection updates while it is stored.
+   */
+  readonly ingest: IngestQueue;
+
+  constructor(
+    private store: Store,
+    ingestLimits: Partial<IngestLimits> = {}
+  ) {
     super();
+    this.ingest = new IngestQueue(store, (op, chatJid, err) => this.logIngestError(op, chatJid, null, err), ingestLimits);
   }
 
   private setState(state: ConnectionState): void {
@@ -264,54 +276,60 @@ export class WhatsAppConnection extends EventEmitter<ConnectionEvents> {
       }
     });
 
-    socket.ev.on("messaging-history.set", (batch) => this.ingestHistory(batch));
+    // From here on, handlers only enqueue: the writes happen in the ingest
+    // queue, in arrival order, so the socket is never kept waiting on SQLite.
+    socket.ev.on("messaging-history.set", (batch) => this.enqueueHistory(batch));
 
     // Baileys' own verdict on a sync phase: finished, or stalled (no more
-    // batches arriving). Folded into the same record the batches update.
+    // batches arriving). Queued behind the batches it refers to, so "complete"
+    // is only recorded once they are actually stored.
     socket.ev.on("messaging-history.status", (milestone) => {
-      try {
-        const next = applyHistoryStatus(readHistorySync(this.store), milestone);
-        if (next) writeHistorySync(this.store, next);
-      } catch (err) {
-        this.logIngestError("sync.status", null, null, err);
-      }
+      this.ingest.push({
+        op: "sync.status",
+        size: 1,
+        write: () => {
+          const next = applyHistoryStatus(readHistorySync(this.store), milestone);
+          if (next) writeHistorySync(this.store, next);
+        },
+      });
     });
 
     // Per-message alt keys are the richest mapping source (every 1:1 message
     // carries the counterpart address). Capture them before anything else.
     socket.ev.on("lid-mapping.update", (m) => {
-      if (m?.lid && m?.pn) this.store.mapJids(m.lid, m.pn);
+      if (m?.lid && m?.pn) this.enqueueEach("sync.contacts", [m], () => null, (x) => void this.store.mapJids(x.lid, x.pn));
     });
 
     // Receipts: how far each of OUR messages got (server → phone → read).
     // Without this the app could only ever say "sent", even when the phone
     // never received the message — exactly how a lost video went unnoticed.
+    // Queued so a receipt never lands before the message it is for.
     socket.ev.on("messages.update", (updates) => {
-      for (const { key, update } of updates) {
+      this.enqueueEach("sync.receipts", updates, (u) => u.key?.remoteJid ?? null, ({ key, update }) => {
         const status = typeof update?.status === "number" ? update.status : null;
-        if (!key?.remoteJid || !key.id || status === null || !key.fromMe) continue;
+        if (!key?.remoteJid || !key.id || status === null || !key.fromMe) return;
         this.store.updateMessageStatus(key.remoteJid, key.id, status);
-      }
+      });
     });
 
     socket.ev.on("chats.upsert", (chats) => {
-      this.each("sync.chats", chats, (chat) => chat.id ?? null, (chat) => this.upsertChatSnapshot(chat));
+      this.enqueueEach("sync.chats", chats, (chat) => chat.id ?? null, (chat) => this.upsertChatSnapshot(chat));
     });
 
     // Everything that changes on a chat after the initial sync — renamed,
     // read or marked unread on the phone, archived — arrives only here.
     socket.ev.on("chats.update", (updates) => {
-      this.each("sync.chats", updates, (u) => u.id ?? null, (u) => this.applyChatUpdate(u));
+      this.enqueueEach("sync.chats", updates, (u) => u.id ?? null, (u) => this.applyChatUpdate(u));
     });
 
     socket.ev.on("contacts.upsert", (contacts) => {
-      this.each("sync.contacts", contacts, (c) => c.id ?? null, (c) => this.linkContact(c));
+      this.enqueueEach("sync.contacts", contacts, (c) => c.id ?? null, (c) => this.linkContact(c));
     });
 
     // Renames (saved name or push name) and @lid/phone pairings that show up
     // after the initial sync. Picture-only updates carry nothing we store.
     socket.ev.on("contacts.update", (updates) => {
-      this.each("sync.contacts", updates, (c) => c.id ?? null, (c) => {
+      this.enqueueEach("sync.contacts", updates, (c) => c.id ?? null, (c) => {
         if (!c.id || (!c.name && !c.notify && !c.lid && !c.phoneNumber)) return;
         this.linkContact(c);
       });
@@ -320,7 +338,7 @@ export class WhatsAppConnection extends EventEmitter<ConnectionEvents> {
     // Group subject changes. The store keeps only the name; description,
     // settings and membership are read live (groupMetadata) when needed.
     socket.ev.on("groups.update", (updates) => {
-      this.each("sync.groups", updates, (g) => g.id ?? null, (g) => {
+      this.enqueueEach("sync.groups", updates, (g) => g.id ?? null, (g) => {
         if (g.id && g.subject) this.store.upsertChat({ jid: g.id, name: g.subject, isGroup: true });
       });
     });
@@ -329,8 +347,8 @@ export class WhatsAppConnection extends EventEmitter<ConnectionEvents> {
     // names the participants with both their @lid and phone number — the
     // pairing that lets their messages be attributed to the right person.
     socket.ev.on("group-participants.update", ({ id, participants }) => {
-      this.each("sync.groups", [id], (g) => g, (g) => this.store.upsertChat({ jid: g, isGroup: true }));
-      this.each("sync.groups", participants ?? [], () => id, (p) => {
+      this.enqueueEach("sync.groups", [id], (g) => g, (g) => this.store.upsertChat({ jid: g, isGroup: true }));
+      this.enqueueEach("sync.groups", participants ?? [], () => id, (p) => {
         this.linkContact(typeof p === "string" ? { id: p } : p);
       });
     });
@@ -339,10 +357,10 @@ export class WhatsAppConnection extends EventEmitter<ConnectionEvents> {
     // messages lived on here — searchable, quotable, fed to analysis.
     socket.ev.on("messages.delete", (del) => {
       if ("all" in del) {
-        this.each("sync.delete", [del.jid], (j) => j, (j) => void this.store.deleteMessages(j, null));
+        this.enqueueEach("sync.delete", [del.jid], (j) => j, (j) => void this.store.deleteMessages(j, null));
         return;
       }
-      this.each("sync.delete", del.keys, (k) => k.remoteJid ?? null, (k) => {
+      this.enqueueEach("sync.delete", del.keys, (k) => k.remoteJid ?? null, (k) => {
         if (k.remoteJid && k.id) this.store.deleteMessages(k.remoteJid, [k.id]);
       });
     });
@@ -350,46 +368,67 @@ export class WhatsAppConnection extends EventEmitter<ConnectionEvents> {
     // Presence arrives per participant: in a 1:1 the key is the contact, in a
     // group it's whichever member's state changed. Storing by participant
     // (not by chat) is what makes group-member presence work too.
+    // Written directly, not queued: one tiny row per participant, independent
+    // of message order, and contact_presence polls for it right after
+    // subscribing — it must not wait behind a history backlog.
     socket.ev.on("presence.update", ({ presences }) => {
       for (const [participant, data] of Object.entries(presences ?? {})) {
         if (!data?.lastKnownPresence) continue;
-        this.store.upsertPresence({
-          jid: participant,
-          state: data.lastKnownPresence,
-          lastSeen: data.lastSeen ? toMillis(data.lastSeen) : null,
-        });
+        try {
+          this.store.upsertPresence({
+            jid: participant,
+            state: data.lastKnownPresence,
+            lastSeen: data.lastSeen ? toMillis(data.lastSeen) : null,
+          });
+        } catch (err) {
+          this.logIngestError("sync.presence", participant, null, err);
+        }
       }
     });
 
     // Each message is stored on its own: one that fails to convert or save is
     // logged and skipped instead of throwing away the rest of the event.
+    // Listeners hear about a message once its batch has committed.
     socket.ev.on("messages.upsert", ({ messages, type }) => {
-      for (const msg of messages) {
-        let row: MessageRow | null;
-        try {
-          row = this.store.atomically(() => this.ingestLiveMessage(msg, type));
-        } catch (err) {
-          this.logIngestError("sync.upsert", msg.key?.remoteJid ?? null, msg.key?.id ?? null, err);
-          continue;
-        }
-        if (!row) continue;
-        try {
-          this.emit("message", row);
-        } catch (err) {
-          console.error(`[wacon] un oyente de mensajes falló: ${err instanceof Error ? err.message : String(err)}`);
-        }
+      for (const slice of this.slices(messages)) {
+        this.ingest.push({
+          op: "sync.upsert",
+          size: slice.length,
+          write: () => {
+            const rows: MessageRow[] = [];
+            for (const msg of slice) {
+              try {
+                const row = this.store.atomically(() => this.ingestLiveMessage(msg, type));
+                if (row) rows.push(row);
+              } catch (err) {
+                this.logIngestError("sync.upsert", msg.key?.remoteJid ?? null, msg.key?.id ?? null, err);
+              }
+            }
+            return () => {
+              for (const row of rows) {
+                try {
+                  this.emit("message", row);
+                } catch (err) {
+                  console.error(`[wacon] un oyente de mensajes falló: ${err instanceof Error ? err.message : String(err)}`);
+                }
+              }
+            };
+          },
+        });
       }
     });
   }
 
   /**
-   * One history batch. Written in a single transaction so a batch is either
-   * fully applied or not at all, with each message in its own savepoint: a
-   * message that fails (a malformed field, a bad media node) is rolled back
-   * whole, logged and counted, and the rest of the batch is kept. The batch's
-   * place in the sync (type, progress) is recorded in the same transaction.
+   * One history batch, queued as bounded jobs: its lid/phone pairs, chats and
+   * contacts, then its messages in slices of `batchSize`, then the record of
+   * the batch's place in the sync (type, progress). Each job is one
+   * transaction and each item inside it its own savepoint: a message that
+   * fails (a malformed field, a bad media node) is rolled back whole, logged
+   * and counted, and the rest are kept. A slice whose whole transaction fails
+   * counts all its messages as failed; it no longer takes the batch with it.
    */
-  private ingestHistory(batch: {
+  private enqueueHistory(batch: {
     chats: Chat[];
     contacts: Contact[];
     messages: WAMessage[];
@@ -399,27 +438,56 @@ export class WhatsAppConnection extends EventEmitter<ConnectionEvents> {
     syncType?: number | null;
   }): void {
     const { chats, contacts, messages, lidPnMappings, isLatest, progress, syncType } = batch;
-    try {
-      this.store.atomically(() => {
-        for (const m of lidPnMappings ?? []) this.store.mapJids(m.lid, m.pn);
-        this.each("sync.history", chats, (c) => c.id ?? null, (chat) => this.upsertChatSnapshot(chat));
-        this.each("sync.history", contacts, (c) => c.id ?? null, (contact) => this.linkContact(contact));
-        let failed = 0;
-        for (const msg of messages) {
-          try {
-            this.store.atomically(() => this.ingestHistoryMessage(msg));
-          } catch (err) {
-            failed++;
-            this.logIngestError("sync.history", msg.key?.remoteJid ?? null, msg.key?.id ?? null, err);
+    this.enqueueEach("sync.history", lidPnMappings ?? [], () => null, (m) => void this.store.mapJids(m.lid, m.pn));
+    this.enqueueEach("sync.history", chats, (c) => c.id ?? null, (chat) => this.upsertChatSnapshot(chat));
+    this.enqueueEach("sync.history", contacts, (c) => c.id ?? null, (contact) => this.linkContact(contact));
+    const tally = { stored: 0, failed: 0 };
+    for (const slice of this.slices(messages)) {
+      this.ingest.push({
+        op: "sync.history",
+        size: slice.length,
+        write: () => {
+          let failed = 0;
+          for (const msg of slice) {
+            try {
+              this.store.atomically(() => this.ingestHistoryMessage(msg));
+            } catch (err) {
+              failed++;
+              this.logIngestError("sync.history", msg.key?.remoteJid ?? null, msg.key?.id ?? null, err);
+            }
           }
-        }
-        const prev = readHistorySync(this.store);
-        writeHistorySync(this.store, applyHistoryChunk(prev, { syncType, progress, isLatest, messages: messages.length - failed, failed }));
+          return () => {
+            tally.stored += slice.length - failed;
+            tally.failed += failed;
+          };
+        },
+        onError: () => {
+          tally.failed += slice.length;
+        },
       });
-    } catch (err) {
-      // The whole batch rolled back (disk full, database locked…). Never let
-      // it throw into Baileys; the error is what doctor/error_log will show.
-      this.logIngestError("sync.history", null, null, err);
+    }
+    this.ingest.push({
+      op: "sync.status",
+      size: 1,
+      write: () => {
+        const prev = readHistorySync(this.store);
+        writeHistorySync(this.store, applyHistoryChunk(prev, { syncType, progress, isLatest, messages: tally.stored, failed: tally.failed }));
+      },
+    });
+  }
+
+  /** `items` cut into pieces of at most one ingest batch. */
+  private slices<T>(items: readonly T[]): T[][] {
+    const size = this.ingest.limits.batchSize;
+    const out: T[][] = [];
+    for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+    return out;
+  }
+
+  /** Queue `fn` over `items`, a batch per job, each item on its own (see `each`). */
+  private enqueueEach<T>(operation: string, items: readonly T[], chatOf: (item: T) => string | null, fn: (item: T) => void): void {
+    for (const slice of this.slices(items)) {
+      this.ingest.push({ op: operation, size: slice.length, write: () => this.each(operation, slice, chatOf, fn) });
     }
   }
 
@@ -893,6 +961,9 @@ export class WhatsAppConnection extends EventEmitter<ConnectionEvents> {
     this.stopped = true;
     this.cancelReconnect();
     this.socket?.end(undefined);
+    // Whatever the socket already handed over is written before the store
+    // closes: a shutdown must not drop received messages.
+    this.ingest.flush();
     this.setState("disconnected");
   }
 }

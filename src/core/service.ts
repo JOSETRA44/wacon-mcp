@@ -16,6 +16,7 @@ import { freeDiskBytes } from "./auth-state.js";
 import { classifyLink, extractUrls, patternsFor, type LinkKind } from "./links.js";
 import { runDoctor, type DoctorReport } from "./doctor.js";
 import { describeHistorySync, readHistorySync, type HistorySyncState } from "./sync-state.js";
+import type { IngestStats } from "./ingest-queue.js";
 import { ProactiveScheduler } from "./scheduler.js";
 import { AnalysisRunner, type AnalysisScope, type AnalysisJob } from "../analysis/runner.js";
 import { extractFacts, extractActionables } from "../analysis/extractors.js";
@@ -57,6 +58,8 @@ export interface StatusInfo {
   stats: { chats: number; contacts: number; messages: number; outgoing: number };
   /** Where the WhatsApp history sync stands (null: never recorded). */
   sync: (HistorySyncState & { verdict: string; detail: string }) | null;
+  /** What WhatsApp delivered and is still waiting to be written. */
+  ingest: IngestStats;
 }
 
 export interface LinkHit {
@@ -148,13 +151,14 @@ export class WaconService {
       cursor: this.watch.cursor,
       stats: this.store.stats(),
       sync: this.historySync(),
+      ingest: this.connection.ingest.stats(),
     };
   }
 
   private historySync(): StatusInfo["sync"] {
     const state = readHistorySync(this.store);
     if (!state) return null;
-    const { verdict, detail } = describeHistorySync(state);
+    const { verdict, detail } = describeHistorySync(state, Date.now(), this.connection.ingest.stats().pending);
     return { ...state, verdict, detail };
   }
 
@@ -780,6 +784,7 @@ export class WaconService {
       store: this.store,
       daemon,
       lastAuthError: this.connection.lastAuthError,
+      ingest: this.connection.ingest.stats(),
     });
   }
 
