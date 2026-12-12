@@ -424,7 +424,10 @@ export class Store {
          ON CONFLICT(jid) DO UPDATE SET
            name = COALESCE(excluded.name, chats.name),
            is_group = MAX(chats.is_group, excluded.is_group),
-           unread_count = COALESCE(NULLIF(excluded.unread_count, -1), chats.unread_count),
+           -- -1 = "count unknown, keep the stored one". It must be read from the
+           -- parameter: excluded.unread_count is already clamped to 0 by the
+           -- VALUES clause, so comparing that to -1 reset every badge to 0.
+           unread_count = CASE WHEN @unreadCount < 0 THEN chats.unread_count ELSE excluded.unread_count END,
            last_message_ts = MAX(COALESCE(chats.last_message_ts, 0), COALESCE(excluded.last_message_ts, 0))`
       )
       .run({
@@ -452,6 +455,14 @@ export class Store {
     return (this.db.prepare(`SELECT COUNT(*) n FROM chats WHERE archived = 1`).get() as { n: number }).n;
   }
 
+  /**
+   * Run `fn` in one transaction. Nested calls become savepoints, so an inner
+   * failure rolls back only its own writes while the outer batch carries on.
+   */
+  atomically<T>(fn: () => T): T {
+    return this.db.transaction(fn)();
+  }
+
   /** Small facts the store keeps across runs (one-off repairs, sync flags). */
   getMeta(key: string): string | null {
     return (this.db.prepare(`SELECT value FROM meta WHERE key = ?`).get(key) as { value: string } | undefined)?.value ?? null;
@@ -466,6 +477,11 @@ export class Store {
    */
   bumpUnread(jid: string): void {
     this.db.prepare(`UPDATE chats SET unread_count = unread_count + 1 WHERE jid = ?`).run(jid);
+  }
+
+  /** "Mark as unread" on the phone: the badge shows at least one. */
+  markUnread(jid: string): void {
+    this.db.prepare(`UPDATE chats SET unread_count = MAX(unread_count, 1) WHERE jid = ?`).run(jid);
   }
 
   /** Reading (or replying to) a chat clears its badge, same as on the phone. */
@@ -577,19 +593,69 @@ export class Store {
 
   // ── messages ─────────────────────────────────────────────
 
-  insertMessage(msg: MessageRow): void {
-    const result = this.db
+  /**
+   * Store a message, or complete one that was stored without content.
+   *
+   * A message can arrive first as an undecryptable stub (no text, type
+   * `unknown`) and later in full — on a retry or in history sync. Discarding
+   * the second copy (the old `DO NOTHING`) froze the empty one forever. A copy
+   * that brings text now fills it in; a copy with less never erases more.
+   */
+  insertMessage(msg: MessageRow): "inserted" | "repaired" | "unchanged" {
+    const existing = this.db.prepare(`SELECT rowid, text FROM messages WHERE chat_jid = ? AND id = ?`).get(msg.chat_jid, msg.id) as
+      | { rowid: number; text: string | null }
+      | undefined;
+    if (!existing) {
+      const result = this.db
+        .prepare(
+          `INSERT INTO messages (id, chat_jid, sender_jid, from_me, timestamp, text, message_type, quoted_id)
+           VALUES (@id, @chat_jid, @sender_jid, @from_me, @timestamp, @text, @message_type, @quoted_id)
+           ON CONFLICT(chat_jid, id) DO NOTHING`
+        )
+        .run(msg);
+      if (result.changes === 0) return "unchanged";
+      this.indexMessageVector(Number(result.lastInsertRowid), msg);
+      return "inserted";
+    }
+    if (existing.text !== null || msg.text === null) return "unchanged";
+    this.db
       .prepare(
-        `INSERT INTO messages (id, chat_jid, sender_jid, from_me, timestamp, text, message_type, quoted_id)
-         VALUES (@id, @chat_jid, @sender_jid, @from_me, @timestamp, @text, @message_type, @quoted_id)
-         ON CONFLICT(chat_jid, id) DO NOTHING`
+        `UPDATE messages SET text = @text, message_type = @message_type,
+           sender_jid = COALESCE(sender_jid, @sender_jid), quoted_id = COALESCE(quoted_id, @quoted_id)
+         WHERE chat_jid = @chat_jid AND id = @id`
       )
       .run(msg);
-    if (result.changes > 0 && msg.text && msg.text.length >= 4) {
-      this.db
-        .prepare(`INSERT OR REPLACE INTO message_vectors (rowid, chat_jid, timestamp, vec) VALUES (?, ?, ?, ?)`)
-        .run(result.lastInsertRowid, msg.chat_jid, msg.timestamp, toBlob(vectorize(msg.text)));
-    }
+    this.indexMessageVector(existing.rowid, msg);
+    return "repaired";
+  }
+
+  private indexMessageVector(rowid: number, msg: MessageRow): void {
+    if (!msg.text || msg.text.length < 4) return;
+    this.db
+      .prepare(`INSERT OR REPLACE INTO message_vectors (rowid, chat_jid, timestamp, vec) VALUES (?, ?, ?, ?)`)
+      .run(rowid, msg.chat_jid, msg.timestamp, toBlob(vectorize(msg.text)));
+  }
+
+  /**
+   * Drop messages the user deleted on the phone ("delete for me"), or a whole
+   * chat's messages when it was cleared (`ids` null), with their vectors and
+   * media stubs. A cleared chat may be stored under both halves of an
+   * @lid/phone pair; single messages are looked up in the twin if not found.
+   */
+  deleteMessages(chatJid: string, ids: string[] | null): number {
+    const run = (jid: string): number => {
+      const only = (col: string) => (ids ? `AND ${col} IN (SELECT value FROM json_each(?))` : "");
+      const args = ids ? [jid, JSON.stringify(ids)] : [jid];
+      this.db.prepare(`DELETE FROM message_vectors WHERE rowid IN (SELECT rowid FROM messages WHERE chat_jid = ? ${only("id")})`).run(...args);
+      this.db.prepare(`DELETE FROM media WHERE chat_jid = ? ${only("msg_id")}`).run(...args);
+      return this.db.prepare(`DELETE FROM messages WHERE chat_jid = ? ${only("id")}`).run(...args).changes;
+    };
+    const alt = chatJid.endsWith("@lid") ? this.pnForLid(chatJid) : this.lidForPn(chatJid);
+    return this.atomically(() => {
+      const n = run(chatJid);
+      if (alt && (ids === null || n === 0)) return n + run(alt);
+      return n;
+    });
   }
 
   /**

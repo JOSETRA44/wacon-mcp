@@ -8,6 +8,9 @@ import makeWASocket, {
   downloadMediaMessage,
   type WASocket,
   type WAMessage,
+  type Chat,
+  type ChatUpdate,
+  type Contact,
   type GroupMetadata,
   type WAPresence,
 } from "@whiskeysockets/baileys";
@@ -18,6 +21,7 @@ import pino from "pino";
 import { AUTH_DIR, ensureDirs } from "./paths.js";
 import { useWaconAuthState } from "./auth-state.js";
 import type { Store, MessageRow, MediaRow } from "./store.js";
+import { applyHistoryChunk, applyHistoryStatus, readHistorySync, writeHistorySync } from "./sync-state.js";
 
 const MEDIA_KINDS = ["image", "audio", "video", "document", "sticker"] as const;
 export type MediaKind = (typeof MEDIA_KINDS)[number];
@@ -260,36 +264,16 @@ export class WhatsAppConnection extends EventEmitter<ConnectionEvents> {
       }
     });
 
-    socket.ev.on("messaging-history.set", ({ chats, contacts, messages, lidPnMappings }) => {
-      for (const m of lidPnMappings ?? []) this.store.mapJids(m.lid, m.pn);
-      for (const chat of chats) {
-        if (!chat.id) continue;
-        this.store.upsertChat({
-          jid: chat.id,
-          name: chat.name ?? null,
-          unreadCount: chat.unreadCount ?? undefined,
-          lastMessageTs: chat.conversationTimestamp ? toMillis(chat.conversationTimestamp) : null,
-        });
-        if (typeof chat.archived === "boolean") this.store.setArchived(chat.id, chat.archived);
-      }
-      for (const contact of contacts) this.linkContact(contact);
-      this.store.insertMessages(messages.map((m) => this.toRow(m)).filter((m): m is MessageRow => m !== null));
-      // History messages carry media too — without this, everything synced from
-      // history (stickers, images, audio) would have no downloadable stub.
-      for (const msg of messages) {
-        this.captureAltMapping(msg);
-        this.captureReaction(msg);
-        const row = this.toRow(msg);
-        if (!row) continue;
-        // History-synced messages carry pushName too, same as live ones —
-        // without this, every sender who was never messaged live (which is
-        // most of a freshly-synced account) never gets a name captured, and
-        // shows as a bare jid/number forever.
-        if (msg.pushName && row.sender_jid && !row.from_me) {
-          this.store.upsertContact({ jid: row.sender_jid, notifyName: msg.pushName });
-        }
-        const { stub } = extractMedia(msg);
-        if (stub) this.store.upsertMedia({ chat_jid: row.chat_jid, msg_id: row.id, timestamp: row.timestamp, ...stub });
+    socket.ev.on("messaging-history.set", (batch) => this.ingestHistory(batch));
+
+    // Baileys' own verdict on a sync phase: finished, or stalled (no more
+    // batches arriving). Folded into the same record the batches update.
+    socket.ev.on("messaging-history.status", (milestone) => {
+      try {
+        const next = applyHistoryStatus(readHistorySync(this.store), milestone);
+        if (next) writeHistorySync(this.store, next);
+      } catch (err) {
+        this.logIngestError("sync.status", null, null, err);
       }
     });
 
@@ -311,31 +295,56 @@ export class WhatsAppConnection extends EventEmitter<ConnectionEvents> {
     });
 
     socket.ev.on("chats.upsert", (chats) => {
-      for (const chat of chats) {
-        if (!chat.id) continue;
-        this.store.upsertChat({
-          jid: chat.id,
-          name: chat.name ?? null,
-          unreadCount: chat.unreadCount ?? undefined,
-          lastMessageTs: chat.conversationTimestamp ? toMillis(chat.conversationTimestamp) : null,
-        });
-        if (typeof chat.archived === "boolean") this.store.setArchived(chat.id, chat.archived);
-      }
+      this.each("sync.chats", chats, (chat) => chat.id ?? null, (chat) => this.upsertChatSnapshot(chat));
     });
 
-    // Archiving on the phone is an app-state change: it only ever arrived
-    // here, and nothing listened — archived chats sat in the main list.
+    // Everything that changes on a chat after the initial sync — renamed,
+    // read or marked unread on the phone, archived — arrives only here.
     socket.ev.on("chats.update", (updates) => {
-      for (const u of updates) {
-        if (u.id && typeof u.archived === "boolean") {
-          this.store.setArchived(u.id, u.archived);
-          this.archiveEvents[u.archived ? "archived" : "unarchived"]++;
-        }
-      }
+      this.each("sync.chats", updates, (u) => u.id ?? null, (u) => this.applyChatUpdate(u));
     });
 
     socket.ev.on("contacts.upsert", (contacts) => {
-      for (const contact of contacts) this.linkContact(contact);
+      this.each("sync.contacts", contacts, (c) => c.id ?? null, (c) => this.linkContact(c));
+    });
+
+    // Renames (saved name or push name) and @lid/phone pairings that show up
+    // after the initial sync. Picture-only updates carry nothing we store.
+    socket.ev.on("contacts.update", (updates) => {
+      this.each("sync.contacts", updates, (c) => c.id ?? null, (c) => {
+        if (!c.id || (!c.name && !c.notify && !c.lid && !c.phoneNumber)) return;
+        this.linkContact(c);
+      });
+    });
+
+    // Group subject changes. The store keeps only the name; description,
+    // settings and membership are read live (groupMetadata) when needed.
+    socket.ev.on("groups.update", (updates) => {
+      this.each("sync.groups", updates, (g) => g.id ?? null, (g) => {
+        if (g.id && g.subject) this.store.upsertChat({ jid: g.id, name: g.subject, isGroup: true });
+      });
+    });
+
+    // Members joining/leaving: no membership table to update, but each event
+    // names the participants with both their @lid and phone number — the
+    // pairing that lets their messages be attributed to the right person.
+    socket.ev.on("group-participants.update", ({ id, participants }) => {
+      this.each("sync.groups", [id], (g) => g, (g) => this.store.upsertChat({ jid: g, isGroup: true }));
+      this.each("sync.groups", participants ?? [], () => id, (p) => {
+        this.linkContact(typeof p === "string" ? { id: p } : p);
+      });
+    });
+
+    // "Delete for me" and "clear chat" on the phone. Without this the deleted
+    // messages lived on here — searchable, quotable, fed to analysis.
+    socket.ev.on("messages.delete", (del) => {
+      if ("all" in del) {
+        this.each("sync.delete", [del.jid], (j) => j, (j) => void this.store.deleteMessages(j, null));
+        return;
+      }
+      this.each("sync.delete", del.keys, (k) => k.remoteJid ?? null, (k) => {
+        if (k.remoteJid && k.id) this.store.deleteMessages(k.remoteJid, [k.id]);
+      });
     });
 
     // Presence arrives per participant: in a 1:1 the key is the contact, in a
@@ -352,35 +361,170 @@ export class WhatsAppConnection extends EventEmitter<ConnectionEvents> {
       }
     });
 
+    // Each message is stored on its own: one that fails to convert or save is
+    // logged and skipped instead of throwing away the rest of the event.
     socket.ev.on("messages.upsert", ({ messages, type }) => {
       for (const msg of messages) {
-        this.captureAltMapping(msg);
-        this.captureReaction(msg);
-        const row = this.toRow(msg);
+        let row: MessageRow | null;
+        try {
+          row = this.store.atomically(() => this.ingestLiveMessage(msg, type));
+        } catch (err) {
+          this.logIngestError("sync.upsert", msg.key?.remoteJid ?? null, msg.key?.id ?? null, err);
+          continue;
+        }
         if (!row) continue;
-        this.store.insertMessage(row);
-        if (row.from_me && typeof msg.status === "number") this.store.updateMessageStatus(row.chat_jid, row.id, msg.status);
-        this.store.upsertChat({ jid: row.chat_jid, lastMessageTs: row.timestamp });
-        // Only live arrivals ("notify") count; "append" is backfill of
-        // messages the phone already knew about. Answering from any device
-        // reads the chat, so an outgoing message clears the badge.
-        if (type === "notify") {
-          if (row.from_me) this.store.clearUnread(row.chat_jid);
-          else this.store.bumpUnread(row.chat_jid);
+        try {
+          this.emit("message", row);
+        } catch (err) {
+          console.error(`[wacon] un oyente de mensajes falló: ${err instanceof Error ? err.message : String(err)}`);
         }
-        if (msg.pushName && row.sender_jid && !row.from_me) {
-          this.store.upsertContact({ jid: row.sender_jid, notifyName: msg.pushName });
-        }
-        // Capture media: persist the downloadable stub and keep the full
-        // message in the LRU so an agent can view/transcribe it shortly after.
-        const { stub } = extractMedia(msg);
-        if (stub) {
-          this.store.upsertMedia({ chat_jid: row.chat_jid, msg_id: row.id, timestamp: row.timestamp, ...stub });
-          this.cacheMessage(row.chat_jid, row.id, msg);
-        }
-        this.emit("message", row);
       }
     });
+  }
+
+  /**
+   * One history batch. Written in a single transaction so a batch is either
+   * fully applied or not at all, with each message in its own savepoint: a
+   * message that fails (a malformed field, a bad media node) is rolled back
+   * whole, logged and counted, and the rest of the batch is kept. The batch's
+   * place in the sync (type, progress) is recorded in the same transaction.
+   */
+  private ingestHistory(batch: {
+    chats: Chat[];
+    contacts: Contact[];
+    messages: WAMessage[];
+    lidPnMappings?: { lid: string; pn: string }[];
+    isLatest?: boolean;
+    progress?: number | null;
+    syncType?: number | null;
+  }): void {
+    const { chats, contacts, messages, lidPnMappings, isLatest, progress, syncType } = batch;
+    try {
+      this.store.atomically(() => {
+        for (const m of lidPnMappings ?? []) this.store.mapJids(m.lid, m.pn);
+        this.each("sync.history", chats, (c) => c.id ?? null, (chat) => this.upsertChatSnapshot(chat));
+        this.each("sync.history", contacts, (c) => c.id ?? null, (contact) => this.linkContact(contact));
+        let failed = 0;
+        for (const msg of messages) {
+          try {
+            this.store.atomically(() => this.ingestHistoryMessage(msg));
+          } catch (err) {
+            failed++;
+            this.logIngestError("sync.history", msg.key?.remoteJid ?? null, msg.key?.id ?? null, err);
+          }
+        }
+        const prev = readHistorySync(this.store);
+        writeHistorySync(this.store, applyHistoryChunk(prev, { syncType, progress, isLatest, messages: messages.length - failed, failed }));
+      });
+    } catch (err) {
+      // The whole batch rolled back (disk full, database locked…). Never let
+      // it throw into Baileys; the error is what doctor/error_log will show.
+      this.logIngestError("sync.history", null, null, err);
+    }
+  }
+
+  private ingestHistoryMessage(msg: WAMessage): void {
+    this.captureAltMapping(msg);
+    this.captureReaction(msg);
+    const row = this.toRow(msg);
+    if (!row) return;
+    this.store.insertMessage(row);
+    // History-synced messages carry pushName too, same as live ones —
+    // without this, every sender who was never messaged live (which is
+    // most of a freshly-synced account) never gets a name captured, and
+    // shows as a bare jid/number forever.
+    if (msg.pushName && row.sender_jid && !row.from_me) {
+      this.store.upsertContact({ jid: row.sender_jid, notifyName: msg.pushName });
+    }
+    // History messages carry media too — without this, everything synced from
+    // history (stickers, images, audio) would have no downloadable stub.
+    const { stub } = extractMedia(msg);
+    if (stub) this.store.upsertMedia({ chat_jid: row.chat_jid, msg_id: row.id, timestamp: row.timestamp, ...stub });
+  }
+
+  private ingestLiveMessage(msg: WAMessage, type: string): MessageRow | null {
+    this.captureAltMapping(msg);
+    this.captureReaction(msg);
+    const row = this.toRow(msg);
+    if (!row) return null;
+    this.store.insertMessage(row);
+    if (row.from_me && typeof msg.status === "number") this.store.updateMessageStatus(row.chat_jid, row.id, msg.status);
+    this.store.upsertChat({ jid: row.chat_jid, lastMessageTs: row.timestamp });
+    // Only live arrivals ("notify") count; "append" is backfill of
+    // messages the phone already knew about. Answering from any device
+    // reads the chat, so an outgoing message clears the badge.
+    if (type === "notify") {
+      if (row.from_me) this.store.clearUnread(row.chat_jid);
+      else this.store.bumpUnread(row.chat_jid);
+    }
+    if (msg.pushName && row.sender_jid && !row.from_me) {
+      this.store.upsertContact({ jid: row.sender_jid, notifyName: msg.pushName });
+    }
+    // Capture media: persist the downloadable stub and keep the full
+    // message in the LRU so an agent can view/transcribe it shortly after.
+    const { stub } = extractMedia(msg);
+    if (stub) {
+      this.store.upsertMedia({ chat_jid: row.chat_jid, msg_id: row.id, timestamp: row.timestamp, ...stub });
+      this.cacheMessage(row.chat_jid, row.id, msg);
+    }
+    return row;
+  }
+
+  /** A full chat as history sync / chats.upsert deliver it. */
+  private upsertChatSnapshot(chat: Chat): void {
+    if (!chat.id) return;
+    this.store.upsertChat({
+      jid: chat.id,
+      name: chat.name ?? null,
+      unreadCount: chat.unreadCount ?? undefined,
+      lastMessageTs: chat.conversationTimestamp ? toMillis(chat.conversationTimestamp) : null,
+    });
+    if (typeof chat.archived === "boolean") this.store.setArchived(chat.id, chat.archived);
+  }
+
+  /**
+   * A partial chat change. Its unreadCount is NOT a total: Baileys sends +N
+   * for new incoming messages (already counted by messages.upsert, so adding
+   * them again would double the badge), 0 when the chat was read on the phone
+   * and -1 when it was marked unread.
+   */
+  private applyChatUpdate(u: ChatUpdate): void {
+    if (!u.id) return;
+    const ts = u.conversationTimestamp ? toMillis(u.conversationTimestamp) : null;
+    if (u.name || ts) this.store.upsertChat({ jid: u.id, name: u.name ?? null, lastMessageTs: ts });
+    if (u.unreadCount === 0) this.store.clearUnread(u.id);
+    else if (u.unreadCount === -1) {
+      this.store.upsertChat({ jid: u.id });
+      this.store.markUnread(u.id);
+    }
+    // Archiving on the phone is an app-state change: it only ever arrives
+    // here — before this was listened to, archived chats sat in the main list.
+    if (typeof u.archived === "boolean") {
+      this.store.setArchived(u.id, u.archived);
+      this.archiveEvents[u.archived ? "archived" : "unarchived"]++;
+    }
+  }
+
+  /** Apply `fn` to each item on its own, so one bad item cannot sink the rest. */
+  private each<T>(operation: string, items: readonly T[], chatOf: (item: T) => string | null, fn: (item: T) => void): void {
+    for (const item of items) {
+      try {
+        this.store.atomically(() => fn(item));
+      } catch (err) {
+        this.logIngestError(operation, chatOf(item), null, err);
+      }
+    }
+  }
+
+  /** A sync item that could not be stored: to stderr and error_log, never silent. */
+  private logIngestError(operation: string, chatJid: string | null, msgId: string | null, err: unknown): void {
+    const error = err instanceof Error ? err.message : String(err);
+    console.error(`[wacon] ${operation}: ${error}${msgId ? ` (mensaje ${msgId})` : ""}`);
+    try {
+      this.store.logErrorRow({ operation, chatJid, error, contextJson: msgId ? JSON.stringify({ msgId }) : null });
+    } catch {
+      // The database itself may be what failed; stderr already has it.
+    }
   }
 
   /**

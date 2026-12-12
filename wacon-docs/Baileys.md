@@ -4,7 +4,7 @@ tags: [wacon, dependencias]
 
 # Baileys
 
-`@whiskeysockets/baileys` **7.0.0-rc13** — la librería de ingeniería inversa del protocolo WhatsApp Web más mantenida (2026). Habla el WebSocket multi-device directamente: sin Chromium, sin Puppeteer.
+`@whiskeysockets/baileys` declarada como **`^7.0.0-rc.3`** en `package.json`; el `package-lock.json` la fija en **7.0.0-rc13**, que es la que se instala y contra la que se prueba. Es la librería de ingeniería inversa del protocolo WhatsApp Web más mantenida (2026). Habla el WebSocket multi-device directamente: sin Chromium, sin Puppeteer.
 
 ## Por qué esta y no otras
 - **whatsapp-web.js**: necesita un Chromium headless completo (pesado, frágil ante cambios de UI)
@@ -13,7 +13,8 @@ tags: [wacon, dependencias]
 ## Cómo la usamos (`core/connection.ts`)
 - `useMultiFileAuthState(~/.wacon/auth)` + `makeCacheableSignalKeyStore`
 - `syncFullHistory: true`, `markOnlineOnConnect: false` (ver [[Guardrails-y-Seguridad]])
-- Eventos consumidos: `connection.update` (QR/reconexión), `messaging-history.set` (sync masivo), `messages.upsert`, `chats.upsert`, `contacts.upsert`, `creds.update`
+- Eventos consumidos: `connection.update` (QR/reconexión), `messaging-history.set` (sync masivo, un lote por transacción y cada mensaje aislado), `messaging-history.status` (sync completa/pausada), `messages.upsert`, `messages.update` (recibos), `messages.delete`, `chats.upsert`, `chats.update`, `contacts.upsert`, `contacts.update`, `groups.update`, `group-participants.update`, `lid-mapping.update`, `presence.update`, `creds.update`
+- El estado de la sync de historial queda en `meta.history_sync` y lo reportan `wacon status` (línea `sync:`) y `wacon doctor` («Sincronización de historial»)
 - Reconexión: backoff exponencial 2s→60s; `loggedOut` limpia credenciales
 
 ## Gotchas conocidos

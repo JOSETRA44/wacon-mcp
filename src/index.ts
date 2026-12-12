@@ -108,6 +108,9 @@ program
       console.log(`chats:     ${s.stats.chats}`);
       console.log(`contacts:  ${s.stats.contacts}`);
       console.log(`messages:  ${s.stats.messages} (${s.stats.outgoing} sent by you)`);
+      const sync = s.sync ? s.sync.detail : "sin registro";
+      const syncColor = s.sync?.verdict === "complete" && !s.sync.failed ? pc.green : s.sync?.verdict === "in_progress" ? pc.cyan : pc.yellow;
+      console.log(`sync:      ${syncColor(sync)}`);
       console.log(pc.dim(`home:      ${WACON_HOME}`));
     } catch (err) {
       die(err);
