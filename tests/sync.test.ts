@@ -63,14 +63,19 @@ let store: InstanceType<typeof Store>;
 let conn: InstanceType<typeof WhatsAppConnection>;
 let ev: EventEmitter;
 
-/** Emit like the socket does; a throwing listener is recorded, not fatal to the test. */
+/**
+ * Emit like the socket does; a throwing listener is recorded, not fatal to the
+ * test. Writes now happen in the ingest queue, so wait for it to drain before
+ * looking at the store.
+ */
 const emitted: unknown[] = [];
-function emit(event: string, payload: unknown): void {
+async function emit(event: string, payload: unknown): Promise<void> {
   try {
     ev.emit(event, payload);
   } catch (err) {
     emitted.push(err);
   }
+  await conn.ingest.idle();
 }
 
 const history = (over: Record<string, unknown>) =>
@@ -101,8 +106,8 @@ afterEach(() => {
 afterAll(() => rmSync(env.home, { recursive: true, force: true }));
 
 describe("causa 1 — un mensaje raro no tumba el lote", () => {
-  it("history: los mensajes buenos del lote se guardan aunque uno falle al convertirse", () => {
-    history({
+  it("history: los mensajes buenos del lote se guardan aunque uno falle al convertirse", async () => {
+    await history({
       chats: [{ id: A, name: "Ana", conversationTimestamp: 1_700_000_100 }],
       messages: [text("H1", "hola, ¿cómo vas?"), rarePhoto("RARE"), text("H2", "nos vemos mañana")],
       syncType: RECENT,
@@ -115,8 +120,8 @@ describe("causa 1 — un mensaje raro no tumba el lote", () => {
     expect(store.recentErrors(10).some((e) => e.operation === "sync.history" && e.error.length > 0)).toBe(true);
   });
 
-  it("history: un fallo a mitad de un mensaje no deja ese mensaje a medias ni corta los siguientes", () => {
-    history({
+  it("history: un fallo a mitad de un mensaje no deja ese mensaje a medias ni corta los siguientes", async () => {
+    await history({
       messages: [rarePhoto("CAP", "foto con texto"), text("H3", "después del raro", { pushName: "Beto" } as Partial<WAMessage>)],
     });
     // The broken one is rolled back as a unit (no text row without its media stub)…
@@ -125,7 +130,7 @@ describe("causa 1 — un mensaje raro no tumba el lote", () => {
     expect(store.resolveDisplayName(A)).toBe("Beto");
   });
 
-  it("history: el lote entero se escribe dentro de una transacción", () => {
+  it("history: el lote entero se escribe dentro de una transacción", async () => {
     const seen: boolean[] = [];
     const wrap = <K extends "upsertChat" | "insertMessage" | "upsertContact">(name: K) => {
       const orig = store[name].bind(store) as (...a: unknown[]) => unknown;
@@ -137,7 +142,7 @@ describe("causa 1 — un mensaje raro no tumba el lote", () => {
     wrap("upsertChat");
     wrap("insertMessage");
     wrap("upsertContact");
-    history({
+    await history({
       chats: [{ id: A, name: "Ana" }],
       contacts: [{ id: B, name: "Beto" }],
       messages: [text("T1", "uno"), text("T2", "dos")],
@@ -146,10 +151,10 @@ describe("causa 1 — un mensaje raro no tumba el lote", () => {
     expect(seen.every(Boolean)).toBe(true);
   });
 
-  it("messages.upsert: un mensaje raro no impide guardar el siguiente del mismo evento", () => {
+  it("messages.upsert: un mensaje raro no impide guardar el siguiente del mismo evento", async () => {
     const delivered: string[] = [];
     conn.on("message", (m) => delivered.push(m.id));
-    emit("messages.upsert", { type: "notify", messages: [rarePhoto("RARE2"), text("L1", "llegó en vivo")] });
+    await emit("messages.upsert", { type: "notify", messages: [rarePhoto("RARE2"), text("L1", "llegó en vivo")] });
     expect(emitted).toEqual([]);
     expect(ids()).toEqual(["L1"]);
     expect(delivered).toEqual(["L1"]);
@@ -158,70 +163,70 @@ describe("causa 1 — un mensaje raro no tumba el lote", () => {
 });
 
 describe("causa 2 — los cambios posteriores a la sync inicial entran", () => {
-  it("contacts.update guarda el nombre nuevo y el par @lid/teléfono", () => {
-    emit("contacts.update", [{ id: B, notify: "Beto" }]);
-    emit("contacts.update", [{ id: LID, phoneNumber: PN, name: "Carla" }]);
+  it("contacts.update guarda el nombre nuevo y el par @lid/teléfono", async () => {
+    await emit("contacts.update", [{ id: B, notify: "Beto" }]);
+    await emit("contacts.update", [{ id: LID, phoneNumber: PN, name: "Carla" }]);
     expect(store.resolveDisplayName(B)).toBe("Beto");
     expect(store.pnForLid(LID)).toBe(PN);
     expect(store.resolveDisplayName(LID)).toBe("Carla");
   });
 
-  it("chats.update aplica nombre, timestamp y leído/no leído, no solo el archivado", () => {
+  it("chats.update aplica nombre, timestamp y leído/no leído, no solo el archivado", async () => {
     store.upsertChat({ jid: A, name: null, unreadCount: 3, lastMessageTs: 1_000 });
-    emit("chats.update", [{ id: A, name: "Ana López", unreadCount: 0, conversationTimestamp: 1_700_000_900 }]);
+    await emit("chats.update", [{ id: A, name: "Ana López", unreadCount: 0, conversationTimestamp: 1_700_000_900 }]);
     expect(chat(A)).toEqual({ name: "Ana López", unread_count: 0, last_message_ts: 1_700_000_900_000 });
     // Marked unread on the phone: Baileys sends -1.
-    emit("chats.update", [{ id: A, unreadCount: -1 }]);
+    await emit("chats.update", [{ id: A, unreadCount: -1 }]);
     expect(chat(A)?.unread_count).toBe(1);
   });
 
-  it("el contador de no leídos acumula: cada mensaje entrante suma, no se reinicia a 0", () => {
+  it("el contador de no leídos acumula: cada mensaje entrante suma, no se reinicia a 0", async () => {
     store.upsertChat({ jid: A, unreadCount: 0 });
-    emit("messages.upsert", { type: "notify", messages: [text("N1", "uno"), text("N2", "dos"), text("N3", "tres")] });
+    await emit("messages.upsert", { type: "notify", messages: [text("N1", "uno"), text("N2", "dos"), text("N3", "tres")] });
     expect(chat(A)?.unread_count).toBe(3);
   });
 
-  it("chats.update no cuenta dos veces un mensaje entrante (su +1 ya lo suma messages.upsert)", () => {
+  it("chats.update no cuenta dos veces un mensaje entrante (su +1 ya lo suma messages.upsert)", async () => {
     store.upsertChat({ jid: A, unreadCount: 0 });
-    emit("messages.upsert", { type: "notify", messages: [text("U1", "¿estás?")] });
-    emit("chats.update", [{ id: A, unreadCount: 1, conversationTimestamp: 1_700_001_000 }]);
+    await emit("messages.upsert", { type: "notify", messages: [text("U1", "¿estás?")] });
+    await emit("chats.update", [{ id: A, unreadCount: 1, conversationTimestamp: 1_700_001_000 }]);
     expect(chat(A)?.unread_count).toBe(1);
   });
 
-  it("groups.update renombra el grupo", () => {
+  it("groups.update renombra el grupo", async () => {
     store.upsertChat({ jid: G, name: "Viejo nombre" });
-    emit("groups.update", [{ id: G, subject: "Viaje a Cusco" }]);
+    await emit("groups.update", [{ id: G, subject: "Viaje a Cusco" }]);
     expect(chat(G)?.name).toBe("Viaje a Cusco");
   });
 
-  it("group-participants.update registra a los participantes y su par @lid/teléfono", () => {
-    emit("group-participants.update", { id: G, author: B, participants: [{ id: LID, phoneNumber: PN }], action: "add" });
+  it("group-participants.update registra a los participantes y su par @lid/teléfono", async () => {
+    await emit("group-participants.update", { id: G, author: B, participants: [{ id: LID, phoneNumber: PN }], action: "add" });
     expect(chat(G)).toBeDefined();
     expect(store.pnForLid(LID)).toBe(PN);
   });
 
-  it("messages.delete borra los mensajes eliminados en el teléfono (por clave y el chat entero)", () => {
-    emit("messages.upsert", { type: "append", messages: [text("D1", "borrame porfa"), text("D2", "este se queda"), text("D3", "y este también")] });
-    emit("messages.delete", { keys: [{ remoteJid: A, id: "D1", fromMe: false }] });
+  it("messages.delete borra los mensajes eliminados en el teléfono (por clave y el chat entero)", async () => {
+    await emit("messages.upsert", { type: "append", messages: [text("D1", "borrame porfa"), text("D2", "este se queda"), text("D3", "y este también")] });
+    await emit("messages.delete", { keys: [{ remoteJid: A, id: "D1", fromMe: false }] });
     expect(ids()).toEqual(["D2", "D3"]);
     expect(store.searchMessages("borrame")).toEqual([]);
-    emit("messages.delete", { jid: A, all: true });
+    await emit("messages.delete", { jid: A, all: true });
     expect(ids()).toEqual([]);
   });
 });
 
 describe("causa 3 — se sabe si la sync terminó o quedó a medias", () => {
-  it("cada lote deja su progreso en meta y el 100% la marca completa", () => {
-    history({ messages: [text("S1", "uno")], syncType: RECENT, progress: 40, isLatest: true });
+  it("cada lote deja su progreso en meta y el 100% la marca completa", async () => {
+    await history({ messages: [text("S1", "uno")], syncType: RECENT, progress: 40, isLatest: true });
     expect(syncState()).toMatchObject({ status: "in_progress", syncType: "RECENT", progress: 40, isLatest: true, chunks: 1, messages: 1, failed: 0 });
-    history({ messages: [text("S2", "dos"), text("S3", "tres")], syncType: RECENT, progress: 100 });
+    await history({ messages: [text("S2", "dos"), text("S3", "tres")], syncType: RECENT, progress: 100 });
     expect(syncState()).toMatchObject({ status: "complete", progress: 100, chunks: 2, messages: 3 });
     expect(typeof syncState()?.completedAt).toBe("number");
   });
 
-  it("si WhatsApp deja de mandar lotes, queda marcada como pausada", () => {
-    history({ messages: [text("P1", "uno")], syncType: RECENT, progress: 40, isLatest: true });
-    emit("messaging-history.status", { syncType: RECENT, status: "paused", explicit: false });
+  it("si WhatsApp deja de mandar lotes, queda marcada como pausada", async () => {
+    await history({ messages: [text("P1", "uno")], syncType: RECENT, progress: 40, isLatest: true });
+    await emit("messaging-history.status", { syncType: RECENT, status: "paused", explicit: false });
     expect(syncState()).toMatchObject({ status: "paused", progress: 40 });
   });
 });
@@ -245,7 +250,7 @@ describe("causa 3 — status y doctor lo reportan", () => {
     const { WaconService } = await import("../src/core/service.js");
     const service = new WaconService(store, conn);
     expect(service.status().sync).toBeNull();
-    history({ messages: [text("R1", "uno")], syncType: RECENT, progress: 100, isLatest: true });
+    await history({ messages: [text("R1", "uno")], syncType: RECENT, progress: 100, isLatest: true });
     expect(service.status().sync).toMatchObject({ status: "complete", verdict: "complete", messages: 1, detail: expect.stringMatching(/^completa/) });
     const check = service.doctor(null).checks.find((c) => c.name === "Sincronización de historial");
     expect(check).toMatchObject({ status: "ok", detail: expect.stringMatching(/^completa \(RECENT 100%, 1 mensajes en 1 lotes/) });
@@ -256,21 +261,21 @@ describe("causa 4 — un mensaje guardado incompleto se repara con la copia comp
   const stub = (id: string) =>
     ({ key: { remoteJid: A, id, fromMe: false }, messageTimestamp: 1_700_002_000, messageStubType: 2, message: undefined }) as unknown as WAMessage;
 
-  it("la copia completa en vivo rellena el texto del stub indescifrable", () => {
-    emit("messages.upsert", { type: "notify", messages: [stub("X1")] });
+  it("la copia completa en vivo rellena el texto del stub indescifrable", async () => {
+    await emit("messages.upsert", { type: "notify", messages: [stub("X1")] });
     expect(store.readMessages(A)[0]).toMatchObject({ id: "X1", text: null, message_type: "unknown" });
-    emit("messages.upsert", { type: "notify", messages: [text("X1", "ahora sí se lee", { messageTimestamp: 1_700_002_000 } as Partial<WAMessage>)] });
+    await emit("messages.upsert", { type: "notify", messages: [text("X1", "ahora sí se lee", { messageTimestamp: 1_700_002_000 } as Partial<WAMessage>)] });
     expect(store.readMessages(A)[0]).toMatchObject({ id: "X1", text: "ahora sí se lee", message_type: "conversation" });
     // Repaired text is searchable too (FTS + vector follow the update).
     expect(store.searchMessages("ahora").map((m) => m.id)).toEqual(["X1"]);
     expect((store.db.prepare(`SELECT COUNT(*) n FROM message_vectors`).get() as { n: number }).n).toBe(1);
   });
 
-  it("la copia del historial también repara, y una copia incompleta posterior no borra la buena", () => {
-    emit("messages.upsert", { type: "notify", messages: [stub("X2")] });
-    history({ messages: [text("X2", "llegó por historial", { messageTimestamp: 1_700_002_000 } as Partial<WAMessage>)] });
+  it("la copia del historial también repara, y una copia incompleta posterior no borra la buena", async () => {
+    await emit("messages.upsert", { type: "notify", messages: [stub("X2")] });
+    await history({ messages: [text("X2", "llegó por historial", { messageTimestamp: 1_700_002_000 } as Partial<WAMessage>)] });
     expect(store.readMessages(A)[0]).toMatchObject({ id: "X2", text: "llegó por historial" });
-    emit("messages.upsert", { type: "append", messages: [stub("X2")] });
+    await emit("messages.upsert", { type: "append", messages: [stub("X2")] });
     expect(store.readMessages(A)[0]).toMatchObject({ id: "X2", text: "llegó por historial", message_type: "conversation" });
   });
 });

@@ -13,8 +13,9 @@ tags: [wacon, dependencias]
 ## Cómo la usamos (`core/connection.ts`)
 - `useMultiFileAuthState(~/.wacon/auth)` + `makeCacheableSignalKeyStore`
 - `syncFullHistory: true`, `markOnlineOnConnect: false` (ver [[Guardrails-y-Seguridad]])
-- Eventos consumidos: `connection.update` (QR/reconexión), `messaging-history.set` (sync masivo, un lote por transacción y cada mensaje aislado), `messaging-history.status` (sync completa/pausada), `messages.upsert`, `messages.update` (recibos), `messages.delete`, `chats.upsert`, `chats.update`, `contacts.upsert`, `contacts.update`, `groups.update`, `group-participants.update`, `lid-mapping.update`, `presence.update`, `creds.update`
+- Eventos consumidos: `connection.update` (QR/reconexión), `messaging-history.set` (sync masivo, troceado en lotes de ≤100 mensajes por transacción y cada mensaje aislado), `messaging-history.status` (sync completa/pausada), `messages.upsert`, `messages.update` (recibos), `messages.delete`, `chats.upsert`, `chats.update`, `contacts.upsert`, `contacts.update`, `groups.update`, `group-participants.update`, `lid-mapping.update`, `presence.update`, `creds.update`
 - El estado de la sync de historial queda en `meta.history_sync` y lo reportan `wacon status` (línea `sync:`) y `wacon doctor` («Sincronización de historial»)
+- Los handlers solo encolan: todo lo que escribe en la DB pasa por una cola de ingesta FIFO (`src/core/ingest-queue.ts`) que guarda en orden, un lote por transacción, cediendo el event loop cada ~20 ms; así un historial grande no retrasa `creds.update` ni `connection.update` (que, junto con `presence.update`, se atienden directo). Si se acumulan 20 000 elementos sin guardar, el siguiente evento espera (se guarda en el acto hasta bajar a 10 000): nada se descarta, y cada llenado queda en stderr y en `wacon status` (línea `ingesta:`) / `wacon doctor` («Cola de ingesta»). Al parar el daemon se guarda lo pendiente antes de cerrar la DB
 - Reconexión: backoff exponencial 2s→60s; `loggedOut` limpia credenciales
 
 ## Gotchas conocidos

@@ -9,6 +9,7 @@ import { readPersona, isTemplateBody } from "../memory/persona.js";
 import { WACON_HOME } from "./paths.js";
 import { findFfmpeg } from "../media/voice.js";
 import { describeHistorySync, readHistorySync, type HistorySyncState } from "./sync-state.js";
+import type { IngestStats } from "./ingest-queue.js";
 
 export type CheckStatus = "ok" | "warn" | "fail";
 
@@ -250,9 +251,40 @@ export function checkAuthWrites(lastAuthError: string | null): CheckResult {
 }
 
 /** Did the WhatsApp history sync finish, or did it stop halfway? */
-export function checkHistorySync(state: HistorySyncState | null, now = Date.now()): CheckResult {
-  const v = describeHistorySync(state, now);
+export function checkHistorySync(state: HistorySyncState | null, now = Date.now(), pending = 0): CheckResult {
+  const v = describeHistorySync(state, now, pending);
   return { name: "Sincronización de historial", status: v.level, detail: v.detail, fix: v.fix };
+}
+
+/** Items waiting with no write for this long: the ingest queue is stuck. */
+export const INGEST_STUCK_MS = 2 * 60_000;
+
+/**
+ * Is what WhatsApp delivers being written? Pending items, items lost to a
+ * failed write, and how often the queue filled up and made the socket wait.
+ */
+export function checkIngest(stats: IngestStats, now = Date.now()): CheckResult {
+  const name = "Cola de ingesta";
+  const parts = [stats.pending > 0 ? `${stats.pending} pendientes de guardar` : "al día", `${stats.processed} guardados`];
+  if (stats.stalls > 0) parts.push(`se llenó ${stats.stalls} ${stats.stalls === 1 ? "vez" : "veces"} (el socket esperó a que se guardara; nada se descartó)`);
+  const detail = parts.join(", ");
+  if (stats.failed > 0) {
+    return {
+      name,
+      status: "warn",
+      detail: `${detail}, ${stats.failed} elementos no se pudieron guardar`,
+      fix: "El motivo de cada lote fallido está en el registro de errores (operaciones sync.*).",
+    };
+  }
+  if (stats.pending > 0 && now - (stats.lastWriteAt ?? 0) > INGEST_STUCK_MS) {
+    return {
+      name,
+      status: "warn",
+      detail: `${detail}, sin escribir nada desde hace más de ${Math.round(INGEST_STUCK_MS / 60_000)} min`,
+      fix: "Revisa el registro de errores y el disco; reiniciar el daemon guarda lo pendiente antes de cerrar.",
+    };
+  }
+  return { name, status: "ok", detail };
 }
 
 export interface DoctorInputs {
@@ -261,6 +293,8 @@ export interface DoctorInputs {
   daemon: { port: number; pid: number } | null;
   /** Last credential write/read failure seen by the live connection, if any. */
   lastAuthError?: string | null;
+  /** The live connection's ingest queue (absent when diagnosing without a daemon). */
+  ingest?: IngestStats;
 }
 
 export function runDoctor(inputs: DoctorInputs): DoctorReport {
@@ -285,10 +319,12 @@ export function runDoctor(inputs: DoctorInputs): DoctorReport {
 
   // History sync: finished, still running, or stalled halfway
   try {
-    checks.push(checkHistorySync(readHistorySync(inputs.store)));
+    checks.push(checkHistorySync(readHistorySync(inputs.store), Date.now(), inputs.ingest?.pending ?? 0));
   } catch (err) {
     checks.push({ name: "Sincronización de historial", status: "warn", detail: `no se pudo leer el estado: ${err instanceof Error ? err.message : String(err)}` });
   }
+
+  if (inputs.ingest) checks.push(checkIngest(inputs.ingest));
 
   // Daemon: liveness, staleness and the zombie pattern
   checks.push(checkDaemonProcess(inputs.daemon, s));
