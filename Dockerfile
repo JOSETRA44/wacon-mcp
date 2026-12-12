@@ -10,11 +10,16 @@ ENV WACON_SKIP_POSTINSTALL=1
 COPY package.json package-lock.json tsconfig.json tsup.config.ts ./
 COPY scripts ./scripts
 COPY src ./src
-# npm 11 como en CI: npm 10 (el de Node 22) ignora el "gypfile": false de
-# better-sqlite3 y recompila un binario que ya viene en el paquete, y esta
-# imagen no trae compilador (npm/cli#9837). `prepare` compila dist/ durante
-# npm ci; luego se quitan las devDependencies.
-RUN npm install -g npm@11 && npm ci && npm prune --omit=dev
+# --ignore-scripts: better-sqlite3 trae su binario N-API en prebuilds/ y no
+# necesita ningún script de instalación, pero `npm ci` (npm 10 y 11) arma el
+# árbol desde package-lock.json, que no guarda su "gypfile": false; al ver
+# binding.gyp le inyecta un `node-gyp rebuild` implícito que exige Python y
+# compilador (que esta imagen slim no trae). Los demás scripts de install del
+# árbol no hacen falta (comprobación de versión de Node en baileys, aviso de
+# protobufjs, optimización de esbuild; el postinstall propio ya se salta con
+# WACON_SKIP_POSTINSTALL). Por eso `prepare` no corre solo: se compila dist/
+# a mano y luego se quitan las devDependencies.
+RUN npm ci --ignore-scripts && npm run build && npm prune --omit=dev --ignore-scripts
 
 FROM node:22-bookworm-slim
 ARG INSTALL_FFMPEG=false
