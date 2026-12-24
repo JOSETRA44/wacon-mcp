@@ -308,6 +308,19 @@ const AGENTS: DetectedAgent[] = [
 ];
 const settle = (ms = 60) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Wait for a condition instead of sleeping a fixed time. A fixed `settle(60)` encodes "the UI is
+ * done after 60 ms", which holds on a fast box and not on a loaded Windows runner. The deadline is
+ * only the give-up point for a real regression: on success we return as soon as the condition holds.
+ */
+async function until(cond: () => boolean, what: string, ms = 20_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error(`timed out after ${ms} ms waiting for: ${what}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 async function setup(prefs = DEFAULT_PREFERENCES) {
   const sent: { text: string; replyTo?: string }[] = [];
   let saved = prefs;
@@ -369,43 +382,43 @@ describe("Modo IA in the app", () => {
   const CTRL_A = "\x01";
   const TAB = "\t";
 
-  it("Ctrl+A picks an agent, / runs a quick action, the draft goes to the composer with Tab", async () => {
+  // Every step waits for the frame/state it expects (see `until`), so the test no longer depends on
+  // wall-clock sleeps. The 60 s cap is a ceiling for a starved CI runner; a passing run takes ~1 s.
+  it("Ctrl+A picks an agent, / runs a quick action, the draft goes to the composer with Tab", { timeout: 60_000 }, async () => {
     const { ultra, agent, runtime } = await setup();
     const ui = render(<App controller={ultra} files={{ complete: () => [], exists: () => true, home: () => "/" }} agent={agent} />);
-    await settle();
+    const frame = () => ui.lastFrame() ?? "";
+    const shows = (t: string) => () => frame().includes(t);
     // The list starts with Wacon's own "Wacon IA" row; Ana's chat is next.
+    await until(shows("Ana"), "chat list with Ana");
     ui.stdin.write("\x1b[B");
-    await settle();
+    await until(() => frame().includes("Ana"), "selection moved to Ana");
+    await settle(); // let the selection render before Enter acts on it
     ui.stdin.write(ENTER); // open Ana and focus the composer
-    await settle();
+    await until(() => ultra.getState().openJid === "a@lid", "Ana's chat open");
     ui.stdin.write(CTRL_A);
-    await settle(120);
-    expect(ui.lastFrame()).toContain("elige tu agente");
-    expect(ui.lastFrame()).toContain("Claude Code");
-    expect(ui.lastFrame()).toContain("Gemini CLI");
+    // The picker opens first and fills in once detection (async) resolves: wait for the rows too.
+    await until(() => frame().includes("elige tu agente") && frame().includes("Claude Code") && frame().includes("Gemini CLI"), "agent picker with both agents");
     ui.stdin.write(ENTER); // choose Claude Code
-    await settle(120);
+    await until(shows("está listo para Ana"), "agent ready banner");
     expect(ultra.getState().prefs.agent).toBe("claude");
-    expect(ui.lastFrame()).toContain("está listo para Ana");
 
     ui.stdin.write("/");
-    await settle();
-    expect(ui.lastFrame()).toContain("Resumir el chat");
+    await until(shows("Resumir el chat"), "quick-action menu");
     ui.stdin.write("resp");
-    await settle();
+    await until(shows("Sugerir respuesta"), "menu filtered to 'responder'");
     ui.stdin.write(ENTER);
-    await settle(150);
+    await until(() => agent.chat("a@lid").draft !== null && shows("Borrador para Ana")(), "draft rendered");
     expect(runtime.prompts[0]).toContain("Propón una respuesta");
-    const frame = ui.lastFrame() ?? "";
-    expect(frame).toContain("Sugerir respuesta");
-    expect(frame).toContain("Leyendo 2 mensajes");
-    expect(frame).toContain("Borrador para Ana");
-    expect(frame).toContain("¡Sí, llego a las 8!");
+    const out = frame();
+    expect(out).toContain("Sugerir respuesta");
+    expect(out).toContain("Leyendo 2 mensajes");
+    expect(out).toContain("Borrador para Ana");
+    expect(out).toContain("¡Sí, llego a las 8!");
 
     ui.stdin.write(TAB); // draft → composer
-    await settle();
-    expect(agent.chat("a@lid").draft).toBeNull();
-    expect(ui.lastFrame()).toContain("¡Sí, llego a las 8!");
+    await until(() => agent.chat("a@lid").draft === null, "draft consumed by Tab");
+    await until(shows("¡Sí, llego a las 8!"), "draft text in composer");
     ui.stdin.write(ESC);
     ultra.stop();
     agent.stop();
