@@ -14,6 +14,7 @@ Para crecer, se añaden contenedores. Cuando un servidor se llena, se usa otro s
 | --- | --- |
 | `Dockerfile` | La imagen oficial. Un contenedor = un tenant. |
 | `deploy/tenant/compose.yaml` | La plantilla de un tenant. No se edita: cada tenant aporta sus variables. |
+| `deploy/tenant/persona.example.md` | Plantilla de la persona de un tenant: tono, instrucciones y límites de envío. |
 | `deploy/wacon-tenant` | El script de provisioning: crear, arrancar, ver estado, vincular, borrar. |
 | `deploy/healthcheck.mjs` | La comprobación de salud que Docker ejecuta dentro del contenedor. |
 | `deploy/e2e-tenants.sh` | La prueba de punta a punta con Docker real (la corre CI). |
@@ -55,7 +56,38 @@ El QR lo escanea **la persona dueña de la cuenta**, desde su teléfono: WhatsAp
 3. Escribe `tenants/ana/tenant.env` con el puerto y los límites. Ese archivo es la única configuración del tenant.
 4. Arranca el contenedor `wacon-ana` con su volumen `wacon-ana_data`.
 
-Para registrar sin arrancar, usa `--no-start`.
+Para registrar sin arrancar, usa `--no-start`. Para darle ya su persona, añade `--persona archivo.md` (ver la sección siguiente).
+
+## 2b. Persona de cada tenant
+
+Cada tenant tiene **su propia persona**: el archivo `persona.md` de su volumen, que los agentes reciben en `prepare_reply`, `get_persona` y `get_contact_profile` antes de escribir en nombre de esa cuenta. Además de la voz y las reglas, la persona puede llevar en su cabecera un perfil con nombre, tono, instrucciones y **límites de envío propios**. Parte de la plantilla [`deploy/tenant/persona.example.md`](../deploy/tenant/persona.example.md):
+
+```bash
+cp deploy/tenant/persona.example.md persona-ana.md   # edítalo
+deploy/wacon-tenant persona ana persona-ana.md       # la instala en el tenant ana
+deploy/wacon-tenant persona ana                      # muestra la que tiene ahora
+```
+
+| Clave | Qué hace |
+| --- | --- |
+| `name`, `tone`, `instructions` | Quién es, cómo suena y reglas fijas para el agente. Van tal cual a `prepare_reply`. |
+| `limits.sendRateLimitPerMinute` | Ritmo máximo de envíos de este tenant. Solo puede **endurecer** el de `config.json`, nunca relajarlo. |
+| `limits.maxMessageChars` | Longitud máxima de un mensaje, pie de foto o guion de nota de voz. |
+| `limits.activeHours` | Ventana horaria de envío (`start`, `end`, `timezone` IANA). Fuera de ella se rechaza **todo** lo que sale: mensajes, reacciones, stickers, archivos y notas de voz. Puede cruzar la medianoche. |
+| `tenant` | Vincula el archivo a un tenant. Si no lo pones, se vincula al tenant donde lo instalas. |
+
+Cómo se garantiza que una persona no se filtre ni se aplique en otra cuenta:
+
+- La persona vive en el volumen del tenant, como el resto de sus datos: un tenant no puede leer la de otro.
+- `wacon-tenant persona <id>` solo envía el archivo al contenedor `wacon-<id>`. El `wacon` de dentro lo valida (claves, horas, zona horaria, límites) y lo vincula a su `WACON_TENANT`, que pone la plantilla Compose. Un archivo que declara otro tenant se rechaza en el host y, si alguien lo mete directamente en el contenedor, también dentro.
+- Si una `persona.md` vinculada a otro tenant acaba en un volumen que no es el suyo (copia mal restaurada, volumen montado en otro contenedor), el daemon **no la aplica ni la muestra** y **bloquea los envíos** hasta que se instale la correcta. `wacon doctor` lo marca como fallo. Lo mismo ocurre si el perfil tiene un error, por ejemplo una hora mal escrita: un límite que no se entiende no deja enviar a cualquier hora.
+- Los cambios se aplican en el siguiente `prepare_reply` o envío, sin reiniciar el daemon. `wacon init` actualiza las estadísticas de estilo pero conserva el perfil, los límites y la voz escrita a mano.
+
+Qué se impone y qué no: los **límites** (horario, longitud, ritmo) y el bloqueo por persona ajena o inválida los aplica el daemon en cada envío, venga de MCP, de la CLI o de la API, y un agente no puede saltárselos. El **nombre, tono e instrucciones** son texto que el agente recibe y debe seguir; Wacon no comprueba que lo haga. Si `activeHours` no lleva `timezone`, se usa la zona del contenedor, que en la imagen oficial es UTC: pon siempre la zona.
+
+Si el tenant está parado, `persona` guarda la copia en `tenants/<id>/persona.md` y la instala en el siguiente `start`. Si el contenedor la rechaza, el comando falla y no se guarda nada.
+
+Una instalación personal (sin Docker) usa el mismo archivo: `~/.wacon/persona.md` sin `tenant:` sigue siendo la persona global de siempre, y `wacon persona --import archivo.md` instala una con perfil y límites.
 
 ## 3. Conectar un agente al tenant
 
@@ -155,6 +187,7 @@ Entre tenants están separados:
 - los datos (un volumen por tenant: uno no puede leer los archivos de otro);
 - la red (cada tenant es un proyecto Compose con su propia red: un contenedor no alcanza a otro ni por nombre ni por IP);
 - el acceso a la API (cada tenant tiene su token; el de uno no abre otro);
+- la persona y sus límites (cada tenant aplica solo la suya; una persona vinculada a otro tenant se rechaza y bloquea los envíos, ver *Persona de cada tenant*);
 - el ciclo de vida (parar, reiniciar o borrar uno no toca a los demás).
 
 No protege:
@@ -174,6 +207,7 @@ deploy/wacon-tenant list                 # ids registrados
 deploy/wacon-tenant status               # estado y salud de todos
 deploy/wacon-tenant status ana           # detalle: salud del daemon y disco usado
 deploy/wacon-tenant logs ana             # log del daemon en vivo
+deploy/wacon-tenant persona ana [f.md]   # ver la persona, o instalar otra
 deploy/wacon-tenant stop ana             # parar (conserva sesión y datos)
 deploy/wacon-tenant start ana            # arrancar, o aplicar cambios de tenant.env
 deploy/wacon-tenant restart ana
@@ -216,7 +250,7 @@ La copia contiene las credenciales de WhatsApp: guárdala cifrada.
 
 ## Comprobar que todo funciona
 
-`deploy/e2e-tenants.sh` crea dos tenants de prueba sin sesión y comprueba, con Docker real: que arrancan sanos, que los límites se aplican, que volúmenes, datos, tokens y redes están separados, que los datos sobreviven a destruir el contenedor, que Docker reinicia un daemon que muere, que un daemon congelado pasa a `unhealthy` y que borrar un tenant no afecta al otro. Lo ejecuta el workflow `Tenant packaging` en cada pull request. Para correrlo en tu servidor (necesita `jq`):
+`deploy/e2e-tenants.sh` crea dos tenants de prueba sin sesión y comprueba, con Docker real: que arrancan sanos, que los límites se aplican, que volúmenes, datos, tokens y redes están separados, que cada tenant aplica su propia persona con sus límites (horario, longitud) y rechaza la del otro, que los datos sobreviven a destruir el contenedor, que Docker reinicia un daemon que muere, que un daemon congelado pasa a `unhealthy` y que borrar un tenant no afecta al otro. Lo ejecuta el workflow `Tenant packaging` en cada pull request. Para correrlo en tu servidor (necesita `jq`):
 
 ```bash
 docker build -t wacon:e2e . && WACON_IMAGE=wacon:e2e deploy/e2e-tenants.sh

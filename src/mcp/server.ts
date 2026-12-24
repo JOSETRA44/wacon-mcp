@@ -4,6 +4,7 @@ import packageInfo from "../../package.json" with { type: "json" };
 import QRCode from "qrcode";
 import type { WaconApi } from "./api.js";
 import { PROFILE_SECTIONS } from "../memory/profiles.js";
+import { renderPersonaMarkdown } from "../memory/persona.js";
 import { MAX_WATCH_MINUTES } from "../core/watch.js";
 import { TUI_TOOLSET } from "../tui/domain/agent.js";
 import { LINK_KINDS } from "../core/links.js";
@@ -635,11 +636,13 @@ export function buildMcpServer(api: WaconApi, clientLabel = "mcp", opts: { tools
     async ({ chat }) => json(await api.analyzeContact(chat))
   );
 
+  // Title unchanged on purpose: the TUI auto-approves tools by title (TOOL_TITLES).
   server.registerTool(
     "get_persona",
     {
       title: "The user's global voice",
-      description: "Read the user's global writing persona (persona.md): overall style stats plus hand-written rules that apply to EVERY message sent on their behalf.",
+      description:
+        "Read the persona of the account (tenant) this Wacon serves (persona.md): style stats, hand-written voice and rules, plus its profile (name, tone, instructions) — all of it applies to EVERY message sent on the user's behalf. Also returns the limits in force (rate, max length, active hours) and canSendNow/blockedReason: if canSendNow is false, do not try to send. status 'refused' means persona.md belongs to another tenant or is invalid: sends are blocked and you must not improvise a voice.",
       inputSchema: {},
     },
     async () => json(await api.getPersona())
@@ -751,7 +754,7 @@ export function buildMcpServer(api: WaconApi, clientLabel = "mcp", opts: { tools
     {
       title: "Assemble everything needed to reply authentically",
       description:
-        "THE tool to call before replying. In one shot it bundles the full reasoning context so you don't make 5 separate calls: the user's global persona, the contact's FACTS (dim 1) and gaps, the interaction DYNAMICS + writing STYLE (dim 2), the last messages, relevant memory recall for the situation, and — only if the chat is tagged special — external playbook advice with citations. Sets 'composing' while it works. After it returns, write the reply in the user's voice, send with send_message, then persist what you learned (remember_fact / update_contact_profile / summarize_episode). Untagged chats skip the external notebook entirely (saves tokens and latency).",
+        "THE tool to call before replying. In one shot it bundles the full reasoning context so you don't make 5 separate calls: this account's persona (voice, tone, instructions) and personaStatus (limits in force; canSendNow=false means do not send now, and blockedReason says why), the contact's FACTS (dim 1) and gaps, the interaction DYNAMICS + writing STYLE (dim 2), the last messages, relevant memory recall for the situation, and — only if the chat is tagged special — external playbook advice with citations. Sets 'composing' while it works. After it returns, write the reply in the user's voice, send with send_message, then persist what you learned (remember_fact / update_contact_profile / summarize_episode). Untagged chats skip the external notebook entirely (saves tokens and latency).",
       inputSchema: {
         chat: z.string().describe("Chat JID or phone number"),
         situation: z.string().max(500).optional().describe("What you intend to say or achieve. Enables memory recall and (for tagged chats) the playbook. Omit for a plain context bundle."),
@@ -1082,11 +1085,8 @@ export function buildMcpServer(api: WaconApi, clientLabel = "mcp", opts: { tools
   server.registerResource(
     "persona",
     "wacon://persona",
-    { title: "User persona", description: "Global writing voice of the user", mimeType: "text/markdown" },
-    async (uri) => {
-      const persona = await api.getPersona();
-      return { contents: [{ uri: uri.href, mimeType: "text/markdown", text: persona ? JSON.stringify(persona.stats ?? {}, null, 2) + "\n\n" + persona.body : "No persona yet. Run wacon_init." }] };
-    }
+    { title: "User persona", description: "This account's persona: profile, voice and send limits", mimeType: "text/markdown" },
+    async (uri) => ({ contents: [{ uri: uri.href, mimeType: "text/markdown", text: renderPersonaMarkdown(await api.getPersona()) }] })
   );
 
   server.registerResource(
@@ -1112,11 +1112,10 @@ export function buildMcpServer(api: WaconApi, clientLabel = "mcp", opts: { tools
       argsSchema: { chat: z.string().describe("Chat JID or phone"), instruction: z.string().optional().describe("Optional guidance, e.g. 'decline politely'") },
     },
     async ({ chat, instruction }) => {
-      const [{ profile, persona }, messages] = await Promise.all([api.getProfile(chat), api.readMessages(chat, 25)]);
+      const [{ profile, persona, personaStatus }, messages] = await Promise.all([api.getProfile(chat), api.readMessages(chat, 25)]);
       const context = [
-        "# Persona global del usuario",
-        persona ? persona.body : "(sin persona — ejecuta wacon_init)",
-        persona?.stats ? `Stats globales: ${JSON.stringify(persona.stats)}` : "",
+        "# Persona de esta cuenta",
+        renderPersonaMarkdown({ ...personaStatus, persona }),
         "\n# Perfil de este contacto",
         profile ? `${JSON.stringify(profile.stats ?? {}, null, 1)}\n${profile.body}` : "(sin perfil todavía)",
         "\n# Últimos mensajes (viejo → nuevo)",

@@ -95,12 +95,68 @@ echo "redes: A no alcanza a B ni por nombre ni por IP ($IPB)"
 docker exec "wacon-$A" wacon status >/dev/null || fail "la CLI dentro del contenedor no habla con su daemon"
 echo "CLI dentro del contenedor: ok"
 
+step "personas: cada tenant aplica la suya, con sus límites, y rechaza la del otro"
+PD=$(mktemp -d)
+# Ventana de envío de B que excluye la hora actual (empieza dentro de 2 h).
+H=$(date -u +%H)
+B_START=$(printf '%02d:00' $(((10#$H + 2) % 24)))
+B_END=$(printf '%02d:00' $(((10#$H + 3) % 24)))
+cat >"$PD/a.md" <<'EOF'
+---
+name: Persona E2E A
+tone: cercano
+instructions:
+  - "MARCA-A"
+limits:
+  maxMessageChars: 50
+---
+VOZ-A
+EOF
+cat >"$PD/b.md" <<EOF
+---
+tenant: $B
+name: Persona E2E B
+tone: formal
+instructions:
+  - "MARCA-B"
+limits:
+  activeHours: { start: "$B_START", end: "$B_END", timezone: "UTC" }
+---
+VOZ-B
+EOF
+$T persona "$A" "$PD/a.md"
+$T persona "$B" "$PD/b.md"
+rpcj() { curl -fsS -X POST -H 'content-type: application/json' -H "authorization: Bearer $2" -d "$3" "http://127.0.0.1:$1/rpc"; }
+JA=$(rpcj "$PA" "$TA" '{"method":"getPersona"}')
+JB=$(rpcj "$PB" "$TB" '{"method":"getPersona"}')
+echo "A: $(jq -c '.result | {tenant, status, name: .persona.name, bound: .persona.tenant, limits, canSendNow}' <<<"$JA")"
+echo "B: $(jq -c '.result | {tenant, status, name: .persona.name, bound: .persona.tenant, limits, canSendNow}' <<<"$JB")"
+[[ "$(jq -r '.result | "\(.tenant) \(.status) \(.persona.name) \(.persona.tenant)"' <<<"$JA")" == "$A ok Persona E2E A $A" ]] || fail "A no aplica su persona (o no quedó vinculada a A)"
+[[ "$(jq -r '.result | "\(.tenant) \(.status) \(.persona.name) \(.persona.tenant)"' <<<"$JB")" == "$B ok Persona E2E B $B" ]] || fail "B no aplica su persona"
+grep -q 'MARCA-B\|VOZ-B' <<<"$JA" && fail "A ve la persona de B"
+grep -q 'MARCA-A\|VOZ-A' <<<"$JB" && fail "B ve la persona de A"
+[[ "$(jq -r .result.canSendNow <<<"$JA")" == true ]] || fail "A debería poder enviar ahora"
+[[ "$(jq -r .result.canSendNow <<<"$JB")" == false ]] || fail "B está fuera de su horario y dice que puede enviar"
+# Los límites los aplica el daemon real antes de llegar a WhatsApp (que además
+# no tiene sesión): no sale nada.
+SB=$(rpcj "$PB" "$TB" '{"method":"send","args":["51900000000","hola","e2e"]}')
+[[ "$(jq -r .result.sent <<<"$SB")" == false ]] && grep -q 'Fuera del horario' <<<"$SB" || fail "B no aplicó su horario: $SB"
+SA=$(rpcj "$PA" "$TA" "{\"method\":\"send\",\"args\":[\"51900000000\",\"$(printf 'x%.0s' {1..60})\",\"e2e\"]}")
+[[ "$(jq -r .result.sent <<<"$SA")" == false ]] && grep -q 'demasiado largo' <<<"$SA" || fail "A no aplicó su longitud máxima: $SA"
+echo "límites: B rechaza fuera de su horario ($B_START–$B_END UTC), A rechaza más de 50 caracteres"
+$T persona "$A" "$PD/b.md" 2>/dev/null && fail "wacon-tenant instaló en A la persona de B"
+docker exec -i "wacon-$A" wacon persona --import - <"$PD/b.md" 2>/dev/null && fail "el contenedor de A aceptó la persona de B"
+[[ "$(rpcj "$PA" "$TA" '{"method":"getPersona"}' | jq -r .result.persona.name)" == "Persona E2E A" ]] || fail "A perdió su persona"
+echo "la persona de B no entra en A ni por wacon-tenant ni directamente en el contenedor"
+rm -rf "$PD"
+
 step "persistencia: el volumen sobrevive a destruir el contenedor"
 docker rm -f "wacon-$A" >/dev/null
 $T start "$A"
 $T wait "$A" 120
 [[ "$(docker exec "wacon-$A" cat /data/marca)" == dato-solo-de-a ]] || fail "se perdieron los datos de A"
-echo "datos de A intactos tras recrear el contenedor"
+docker exec "wacon-$A" grep -q 'Persona E2E A' /data/persona.md || fail "se perdió la persona de A"
+echo "datos y persona de A intactos tras recrear el contenedor"
 
 step "reinicio automático si el daemon muere"
 PID=$(daemon_pid "$PA")

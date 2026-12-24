@@ -8,10 +8,15 @@ tags: [wacon, seguridad]
 
 Todo envío — CLI, MCP stdio, MCP HTTP — pasa por `checkSend`:
 
+0. Persona del tenant rechazada (vinculada a otro tenant o con perfil inválido) — rechazo de todo envío
 1. `blockedChats` — rechazo absoluto
 2. `allowedChats` — si no está vacío, allowlist estricta
-3. Rate limit — `sendRateLimitPerMinute` (default 10) contra la tabla `sent_log`
-4. `dryRun` — se loguea pero NO sale; el tool devuelve el motivo
+3. `limits.activeHours` de la persona — fuera de la ventana horaria no sale nada (mensajes, reacciones, stickers, archivos, notas de voz)
+4. `limits.maxMessageChars` de la persona — texto, pie de foto o guion de nota de voz demasiado largo
+5. Rate limit — el menor entre `sendRateLimitPerMinute` (default 10) y `limits.sendRateLimitPerMinute` de la persona, contra la tabla `sent_log`
+6. `dryRun` — se loguea pero NO sale; el tool devuelve el motivo
+
+La persona puede endurecer `config.json`, nunca relajarlo. `prepare_reply` y `get_persona` devuelven los límites vigentes y `canSendNow`/`blockedReason`.
 
 Auditoría: cada envío queda en `sent_log` con `client_name` (cli / stdio-agent / http-agent) y flag de dry-run.
 

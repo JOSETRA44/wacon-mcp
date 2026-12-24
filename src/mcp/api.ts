@@ -1,5 +1,6 @@
 import type { MessageRow } from "../core/store.js";
-import type { StatusInfo, SendResult, WaitResult, DigestEntry, LinkHit } from "../core/service.js";
+import type { StatusInfo, SendResult, WaitResult, DigestEntry, LinkHit, PersonaView } from "../core/service.js";
+import type { PersonaDoc } from "../memory/persona.js";
 import type { LinkKind } from "../core/links.js";
 import type { RecallResult } from "../memory/recall.js";
 import type { WatchRule, WatchSession } from "../core/watch.js";
@@ -19,15 +20,13 @@ type AudioResult = { ok: true; mode: "transcript"; text: string } | { ok: true; 
 export interface ContactProfileBundle {
   profile: ContactProfile | null;
   persona: PersonaDoc | null;
+  personaStatus: Omit<PersonaView, "persona">;
   facts: FactRow[];
   factGaps: { category: string; prompt: string }[];
   tags: string[];
 }
 
-export interface PersonaDoc {
-  stats: Partial<StyleStats> | null;
-  body: string;
-}
+export type { PersonaDoc, PersonaView };
 
 export interface GroupInfo {
   jid: string;
@@ -77,7 +76,8 @@ export interface WaconApi {
   getProfile(chat: string): Promise<ContactProfileBundle>;
   observe(chat: string, section: ProfileSection, observation: string): Promise<void>;
   analyzeContact(chat: string): Promise<{ stats: StyleStats; summary: string }>;
-  getPersona(): Promise<PersonaDoc | null>;
+  /** This tenant's persona (never another tenant's), its limits and whether sending is allowed now. */
+  getPersona(): Promise<PersonaView>;
   initAll(minMessages?: number, minOutgoing?: number): Promise<{ personaMessages: number; profilesCreated: string[] }>;
   rememberFact(chat: string, category: string, fact: string, confidence?: number): Promise<{ id: number; updated: boolean; category: FactCategory }>;
   forgetFact(chat: string, factId: number): Promise<{ removed: boolean }>;

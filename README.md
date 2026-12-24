@@ -101,6 +101,8 @@ wacon persona      # Consulta tu perfil global
 
 Revisa y edita `~/.wacon/persona.md`: define tu voz y las reglas que deben seguir los agentes. Los hechos extraídos automáticamente son candidatos de baja confianza; conviene revisarlos antes de usarlos como contexto.
 
+La cabecera de `persona.md` admite además un perfil opcional: `name`, `tone`, `instructions` y `limits` (ritmo de envío, longitud máxima y horario de envío con zona horaria). Los límites los aplica el daemon a todo lo que sale; fuera del horario no se envía nada. Para instalar una persona validada desde un archivo: `wacon persona --import mi-persona.md` (ejemplo en [`deploy/tenant/persona.example.md`](deploy/tenant/persona.example.md)). Una `persona.md` sin perfil funciona exactamente como antes.
+
 ## Conectar un agente
 
 ### Claude Code
@@ -305,7 +307,9 @@ docker build -t wacon:local .
 deploy/wacon-tenant create ana && deploy/wacon-tenant wait ana && deploy/wacon-tenant login ana
 ```
 
-La guía [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) explica cómo escalar de 1 a N tenants, qué significa que un tenant esté sano, quién custodia las credenciales de cada usuario, los límites de recursos y la operación diaria (actualizar, copias de seguridad, borrar).
+Cada tenant tiene su propia persona (voz, tono, instrucciones y límites de envío), que se instala con `deploy/wacon-tenant persona ana persona-ana.md`. Un tenant nunca ve ni aplica la persona de otro: si le llega una vinculada a otro tenant, la rechaza y bloquea los envíos.
+
+La guía [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) explica cómo escalar de 1 a N tenants, cómo configurar la persona de cada uno, qué significa que un tenant esté sano, quién custodia las credenciales de cada usuario, los límites de recursos y la operación diaria (actualizar, copias de seguridad, borrar).
 
 ## Diagnóstico
 
