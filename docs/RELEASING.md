@@ -22,7 +22,7 @@ node ./smoke/node_modules/@josetra/wacon/dist/index.js --help
 node scripts/smoke-package.mjs ./smoke/node_modules/@josetra/wacon
 ```
 
-Sustituye la versión y la ruta por las del archivo generado. Ejecuta el script `smoke-package.mjs` desde el repositorio, pasando la ruta absoluta al paquete instalado si la carpeta temporal está fuera. Verifica versión del CLI/MCP, herramientas MCP, archivos incluidos y SQLite nativo sin iniciar sesión en WhatsApp. Para evitar instalar las skills durante esta comprobación, define `WACON_SKIP_POSTINSTALL=1` en el entorno.
+Sustituye la versión y la ruta por las del archivo generado. Ejecuta el script `smoke-package.mjs` desde el repositorio, pasando la ruta absoluta al paquete instalado si la carpeta temporal está fuera. Verifica versión del CLI/MCP, herramientas MCP, archivos incluidos y que el daemon instalado abre una base creada con la versión anterior (better-sqlite3), con la red saliente bloqueada y sin iniciar sesión en WhatsApp. Para evitar instalar las skills durante esta comprobación, define `WACON_SKIP_POSTINSTALL=1` en el entorno.
 
 ## Primera publicación
 

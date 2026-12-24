@@ -1,4 +1,4 @@
-import Database from "better-sqlite3";
+import { Database } from "./sqlite.js";
 import { DB_PATH, ensureDirs } from "./paths.js";
 import { vectorize, toBlob } from "../memory/vectorizer.js";
 import { VISIBLE_MESSAGE_SQL } from "./message-types.js";
@@ -390,7 +390,7 @@ const CONVERSATIONAL_ONLY = `AND {col} NOT LIKE '%@newsletter' AND {col} NOT LIK
 const conversational = (col: string) => CONVERSATIONAL_ONLY.replaceAll("{col}", col);
 
 export class Store {
-  readonly db: Database.Database;
+  readonly db: Database;
 
   constructor(dbPath: string = DB_PATH) {
     ensureDirs();
