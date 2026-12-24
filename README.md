@@ -335,7 +335,7 @@ npm link
 | `npm run build` | Generar los ejecutables en `dist/`. |
 | `npm run check` | Ejecutar tipos, pruebas y compilación. |
 
-Las notas de arquitectura y diseño están en [wacon-docs](https://github.com/JOSETRA44/wacon-mcp/tree/main/wacon-docs). Para preparar una versión y configurar la publicación, consulta la [guía de releases](https://github.com/JOSETRA44/wacon-mcp/blob/main/docs/RELEASING.md).
+Las notas de arquitectura y diseño están en [wacon-docs](https://github.com/JOSETRA44/wacon-mcp/tree/main/wacon-docs). Para preparar una versión y configurar la publicación, consulta la [guía de releases](https://github.com/JOSETRA44/wacon-mcp/blob/main/docs/RELEASING.md). El experimento que evaluó sustituir la dependencia opcional `sharp` por decodificadores sin nativos, con sus mediciones, está en [docs/EXPERIMENTO-SHARP.md](docs/EXPERIMENTO-SHARP.md).
 
 Para reportar un problema, incluye la versión de Wacon, Node.js, el sistema operativo y los pasos para reproducirlo en [Issues](https://github.com/JOSETRA44/wacon-mcp/issues). Elimina teléfonos, mensajes privados, tokens y credenciales de los registros que compartas.
 
