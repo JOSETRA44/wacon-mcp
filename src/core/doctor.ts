@@ -6,23 +6,62 @@ import type { ConnectionState } from "./connection.js";
 import { loadNotebooksConfig } from "./notebooks-config.js";
 import { loadConfig } from "./config.js";
 import { resolvePersona, isTemplateBody } from "../memory/persona.js";
-import { WACON_HOME } from "./paths.js";
+import { WACON_HOME, PERSONA_PATH } from "./paths.js";
 import { findFfmpeg } from "../media/voice.js";
 import { describeHistorySync, readHistorySync, type HistorySyncState } from "./sync-state.js";
 import type { IngestStats } from "./ingest-queue.js";
+import { checkSkills, checkDatabaseFile, checkSendGuardrails, checkLocalData } from "./doctor-local.js";
 
 export type CheckStatus = "ok" | "warn" | "fail";
 
 export interface CheckResult {
+  /** Stable machine id (`session.creds`, `skills`…): match on this, not on the human name. */
+  id: string;
   name: string;
   status: CheckStatus;
   detail: string;
+  /** One concrete action. Present on every warn/fail; optional advice on ok. */
   fix?: string;
 }
 
 export interface DoctorReport {
+  /** daemon: full diagnosis through the running daemon · offline: filesystem only, nothing started. */
+  mode: "daemon" | "offline";
   checks: CheckResult[];
+  /** No check failed (warnings allowed). `wacon doctor` exits 1 when false. */
   healthy: boolean;
+  summary: { ok: number; warn: number; fail: number };
+  /** What this mode could not verify, so a clean offline report is not mistaken for a full one. */
+  notChecked: string[];
+}
+
+/**
+ * Every id a check can carry. Skills and docs cite these (the security
+ * contract points at them), and a test keeps this list and the checks in sync.
+ */
+export const DOCTOR_CHECK_IDS = [
+  "session.connection",
+  "session.creds",
+  "session.auth-writes",
+  "daemon.reachable",
+  "daemon.process",
+  "db.store",
+  "db.file",
+  "db.history-sync",
+  "db.ingest",
+  "persona",
+  "sends.guardrails",
+  "skills",
+  "data.local",
+  "notebooklm",
+  "media",
+  "disk",
+] as const;
+
+function finalize(mode: DoctorReport["mode"], checks: CheckResult[], notChecked: string[] = []): DoctorReport {
+  const summary = { ok: 0, warn: 0, fail: 0 };
+  for (const c of checks) summary[c.status]++;
+  return { mode, checks, healthy: summary.fail === 0, summary, notChecked };
 }
 
 /** Try `nlm notebook list --json` and report whether a given notebook exists. */
@@ -36,7 +75,7 @@ function checkNotebookLM(nlmPath: string): CheckResult {
     });
   } catch (err) {
     return {
-      name: "NotebookLM (nlm)",
+      id: "notebooklm", name: "NotebookLM (nlm)",
       status: "warn",
       detail: `no se pudo ejecutar nlm: ${err instanceof Error ? err.message : String(err)}`,
       fix: "Instala el CLI de NotebookLM y asegúrate de que 'nlm' esté en el PATH. El playbook es opcional; Wacon funciona sin él.",
@@ -46,7 +85,7 @@ function checkNotebookLM(nlmPath: string): CheckResult {
     const msg = res.stderr?.trim() || res.error?.message || `código ${res.status}`;
     // Auth failures usually surface here.
     return {
-      name: "NotebookLM (nlm)",
+      id: "notebooklm", name: "NotebookLM (nlm)",
       status: "warn",
       detail: `nlm no respondió correctamente: ${msg.slice(0, 160)}`,
       fix: "Verifica que estés autenticado en NotebookLM (revisa `nlm --help` para el comando de login). El playbook es opcional.",
@@ -66,14 +105,14 @@ function checkNotebookLM(nlmPath: string): CheckResult {
   const missing = [...wanted].filter((w) => !titles.has(w) && !ids.has(w));
   if (missing.length > 0) {
     return {
-      name: "NotebookLM (nlm)",
+      id: "notebooklm", name: "NotebookLM (nlm)",
       status: "warn",
       detail: `nlm autenticado (${notebooks.length} notebooks) pero faltan los mapeados: ${missing.join(", ")}`,
       fix: `Crea el cuaderno en NotebookLM y cárgale tus fuentes, o ajusta ~/.wacon/notebooks.json para apuntar a un notebook existente.`,
     };
   }
   return {
-    name: "NotebookLM (nlm)",
+    id: "notebooklm", name: "NotebookLM (nlm)",
     status: "ok",
     detail: `autenticado, ${notebooks.length} notebooks; los notebooks del playbook existen`,
   };
@@ -91,7 +130,7 @@ function checkDisk(): CheckResult {
     // cause. WhatsApp history sync + SQLite WAL + the media cache need GBs.
     if (freeMb < 1024) {
       return {
-        name: "Espacio en disco",
+        id: "disk", name: "Espacio en disco",
         status: "fail",
         detail: `solo ${freeMb.toFixed(0)} MB libres en ${WACON_HOME}`,
         fix: "Libera espacio YA: sin disco, WhatsApp no puede reconectar (falla al guardar la sesión y parece que te desvincularon).",
@@ -99,15 +138,21 @@ function checkDisk(): CheckResult {
     }
     if (freeMb < 3072) {
       return {
-        name: "Espacio en disco",
+        id: "disk", name: "Espacio en disco",
         status: "warn",
         detail: `${(freeMb / 1024).toFixed(1)} GB libres en ${WACON_HOME}`,
         fix: "Vas justo. La sincronización de historial y el caché de medios pueden llenar lo que queda.",
       };
     }
-    return { name: "Espacio en disco", status: "ok", detail: `${(freeMb / 1024).toFixed(1)} GB libres` };
+    return { id: "disk", name: "Espacio en disco", status: "ok", detail: `${(freeMb / 1024).toFixed(1)} GB libres` };
   } catch {
-    return { name: "Espacio en disco", status: "warn", detail: "no se pudo medir el espacio libre" };
+    return {
+      id: "disk",
+      name: "Espacio en disco",
+      status: "warn",
+      detail: `no se pudo medir el espacio libre en ${WACON_HOME}`,
+      fix: `Comprueba que ${WACON_HOME} existe y es accesible (\`df -h ${WACON_HOME}\`); se crea con \`wacon login\`.`,
+    };
   }
 }
 
@@ -124,6 +169,7 @@ function checkDisk(): CheckResult {
 function checkSessionFiles(): CheckResult {
   const creds = join(WACON_HOME, "auth", "creds.json");
   const backup = `${creds}.bak`;
+  const id = "session.creds";
   const name = "Credenciales de sesión";
   // A usable backup downgrades every failure below from "re-scan the QR" to
   // "restorable", so report it alongside the diagnosis instead of hiding it.
@@ -139,17 +185,18 @@ function checkSessionFiles(): CheckResult {
     : "";
   if (!existsSync(creds)) {
     return hasBackup
-      ? { name, status: "fail", detail: `falta creds.json pero existe el respaldo`, fix: `Ejecuta \`wacon doctor --fix\` para restaurarlo, o \`wacon login\` para vincular de cero.` }
-      : { name, status: "warn", detail: "no hay sesión guardada", fix: "Vincula con `wacon login`." };
+      ? { id, name, status: "fail", detail: `falta creds.json pero existe el respaldo`, fix: `Ejecuta \`wacon doctor --fix\` para restaurarlo, o \`wacon login\` para vincular de cero.` }
+      : { id, name, status: "warn", detail: "no hay sesión guardada", fix: "Vincula con `wacon login`." };
   }
   let raw: string;
   try {
     raw = readFileSync(creds, "utf8");
   } catch {
-    return { name, status: "fail", detail: "no se pudo leer creds.json", fix: "Revisa permisos; si persiste, `wacon login`." };
+    return { id, name, status: "fail", detail: "no se pudo leer creds.json", fix: "Revisa permisos; si persiste, `wacon login`." };
   }
   if (raw.trim().length === 0) {
     return {
+      id,
       name,
       status: "fail",
       detail: "creds.json está VACÍO — la sesión se perderá al reiniciar",
@@ -160,6 +207,7 @@ function checkSessionFiles(): CheckResult {
     JSON.parse(raw);
   } catch {
     return {
+      id,
       name,
       status: "fail",
       detail: "creds.json está corrupto (JSON inválido)",
@@ -167,6 +215,7 @@ function checkSessionFiles(): CheckResult {
     };
   }
   return {
+    id,
     name,
     status: "ok",
     detail: `sesión guardada e íntegra${hasBackup ? " (con respaldo)" : " — aún sin respaldo"}`,
@@ -182,19 +231,31 @@ function checkSessionFiles(): CheckResult {
  * kept serving a dead `logged_out` state. A stale PID file plus an occupied
  * port is the other half: new daemons then crash in an EADDRINUSE loop.
  */
-export function checkDaemonProcess(daemon: { port: number; pid: number } | null, connectionState: ConnectionState): CheckResult {
+export function checkDaemonProcess(
+  daemon: { port: number; pid: number } | null,
+  connectionState: ConnectionState,
+  opts: { expectRunning?: boolean } = { expectRunning: true }
+): CheckResult {
+  const id = "daemon.process";
   const name = "Proceso del daemon";
   const info = readDaemonInfoFile();
   if (!daemon) {
     if (info && !pidAlive(info.pid)) {
       return {
+        id,
         name,
         status: "warn",
         detail: `daemon.json apunta al pid ${info.pid}, que ya no existe`,
         fix: "Registro obsoleto; se limpia solo al siguiente comando, o con `wacon doctor --fix`.",
       };
     }
-    return { name, status: "warn", detail: "no reportado", fix: "El daemon arranca solo al usar cualquier comando." };
+    if (info && !opts.expectRunning) {
+      return { id, name, status: "ok", detail: `registrado (pid ${info.pid}, puerto ${info.port}); --offline no lo consulta` };
+    }
+    if (!opts.expectRunning) {
+      return { id, name, status: "ok", detail: "no está corriendo (arranca solo con el primer comando que lo necesite)" };
+    }
+    return { id, name, status: "warn", detail: "no reportado", fix: "El daemon arranca solo al usar cualquier comando; fuérzalo con `wacon status`." };
   }
   const uptimeMs = info?.startedAt ? Date.now() - new Date(info.startedAt).getTime() : 0;
   const days = uptimeMs / 86_400_000;
@@ -202,13 +263,14 @@ export function checkDaemonProcess(daemon: { port: number; pid: number } | null,
   // it is the zombie pattern, because nothing re-enters the connect path.
   if (connectionState !== "connected" && days >= 1) {
     return {
+      id,
       name,
       status: "fail",
       detail: `lleva ${days.toFixed(1)} días vivo en estado '${connectionState}' — daemon zombi`,
       fix: "Reinícialo: `wacon daemon-restart` (o `wacon login`, que ya fuerza un enlace nuevo).",
     };
   }
-  return { name, status: "ok", detail: `vivo (pid ${daemon.pid}, puerto ${daemon.port}${uptimeMs ? `, ${formatUptime(uptimeMs)}` : ""})` };
+  return { id, name, status: "ok", detail: `vivo (pid ${daemon.pid}, puerto ${daemon.port}${uptimeMs ? `, ${formatUptime(uptimeMs)}` : ""})` };
 }
 
 function formatUptime(ms: number): string {
@@ -240,9 +302,11 @@ function readDaemonInfoFile(): { pid: number; port: number; startedAt?: string }
 
 /** Surface a credential write that failed at runtime (e.g. disk filled up). */
 export function checkAuthWrites(lastAuthError: string | null): CheckResult {
+  const id = "session.auth-writes";
   const name = "Escritura de credenciales";
-  if (!lastAuthError) return { name, status: "ok", detail: "sin errores al guardar la sesión" };
+  if (!lastAuthError) return { id, name, status: "ok", detail: "sin errores al guardar la sesión" };
   return {
+    id,
     name,
     status: "fail",
     detail: lastAuthError,
@@ -253,7 +317,7 @@ export function checkAuthWrites(lastAuthError: string | null): CheckResult {
 /** Did the WhatsApp history sync finish, or did it stop halfway? */
 export function checkHistorySync(state: HistorySyncState | null, now = Date.now(), pending = 0): CheckResult {
   const v = describeHistorySync(state, now, pending);
-  return { name: "Sincronización de historial", status: v.level, detail: v.detail, fix: v.fix };
+  return { id: "db.history-sync", name: "Sincronización de historial", status: v.level, detail: v.detail, fix: v.fix };
 }
 
 /** Items waiting with no write for this long: the ingest queue is stuck. */
@@ -264,12 +328,14 @@ export const INGEST_STUCK_MS = 2 * 60_000;
  * failed write, and how often the queue filled up and made the socket wait.
  */
 export function checkIngest(stats: IngestStats, now = Date.now()): CheckResult {
+  const id = "db.ingest";
   const name = "Cola de ingesta";
   const parts = [stats.pending > 0 ? `${stats.pending} pendientes de guardar` : "al día", `${stats.processed} guardados`];
   if (stats.stalls > 0) parts.push(`se llenó ${stats.stalls} ${stats.stalls === 1 ? "vez" : "veces"} (el socket esperó a que se guardara; nada se descartó)`);
   const detail = parts.join(", ");
   if (stats.failed > 0) {
     return {
+      id,
       name,
       status: "warn",
       detail: `${detail}, ${stats.failed} elementos no se pudieron guardar`,
@@ -278,13 +344,14 @@ export function checkIngest(stats: IngestStats, now = Date.now()): CheckResult {
   }
   if (stats.pending > 0 && now - (stats.lastWriteAt ?? 0) > INGEST_STUCK_MS) {
     return {
+      id,
       name,
       status: "warn",
       detail: `${detail}, sin escribir nada desde hace más de ${Math.round(INGEST_STUCK_MS / 60_000)} min`,
       fix: "Revisa el registro de errores y el disco; reiniciar el daemon guarda lo pendiente antes de cerrar.",
     };
   }
-  return { name, status: "ok", detail };
+  return { id, name, status: "ok", detail };
 }
 
 export interface DoctorInputs {
@@ -303,7 +370,7 @@ export function runDoctor(inputs: DoctorInputs): DoctorReport {
   // WhatsApp
   const s = inputs.connectionState;
   checks.push({
-    name: "Sesión WhatsApp",
+    id: "session.connection", name: "Sesión WhatsApp",
     status: s === "connected" ? "ok" : s === "waiting_qr" ? "warn" : "fail",
     detail: s,
     fix: s === "connected" ? undefined : s === "waiting_qr" ? "Escanea el QR con `wacon login`." : "Ejecuta `wacon login` para vincular la sesión.",
@@ -312,16 +379,28 @@ export function runDoctor(inputs: DoctorInputs): DoctorReport {
   // Local DB
   try {
     const stats = inputs.store.stats();
-    checks.push({ name: "Base de datos local", status: "ok", detail: `${stats.messages} mensajes, ${stats.chats} chats` });
+    checks.push({ id: "db.store", name: "Base de datos local", status: "ok", detail: `${stats.messages} mensajes, ${stats.chats} chats` });
   } catch (err) {
-    checks.push({ name: "Base de datos local", status: "fail", detail: err instanceof Error ? err.message : String(err), fix: "La DB SQLite puede estar corrupta; revisa ~/.wacon/wacon.db" });
+    checks.push({
+      id: "db.store",
+      name: "Base de datos local",
+      status: "fail",
+      detail: err instanceof Error ? err.message : String(err),
+      fix: "La base SQLite puede estar dañada: ejecuta `wacon doctor --offline --json` y sigue el Fix de `db.file`.",
+    });
   }
 
   // History sync: finished, still running, or stalled halfway
   try {
     checks.push(checkHistorySync(readHistorySync(inputs.store), Date.now(), inputs.ingest?.pending ?? 0));
   } catch (err) {
-    checks.push({ name: "Sincronización de historial", status: "warn", detail: `no se pudo leer el estado: ${err instanceof Error ? err.message : String(err)}` });
+    checks.push({
+      id: "db.history-sync",
+      name: "Sincronización de historial",
+      status: "warn",
+      detail: `no se pudo leer el estado: ${err instanceof Error ? err.message : String(err)}`,
+      fix: "Revisa el registro de errores con `wacon errors`; si persiste, reinicia el daemon con `wacon daemon-restart`.",
+    });
   }
 
   if (inputs.ingest) checks.push(checkIngest(inputs.ingest));
@@ -329,8 +408,11 @@ export function runDoctor(inputs: DoctorInputs): DoctorReport {
   // Daemon: liveness, staleness and the zombie pattern
   checks.push(checkDaemonProcess(inputs.daemon, s));
 
-  // Knowledge layer: is the persona actually usable by agents?
+  // Knowledge layer: is the persona actually usable by agents (and is it this tenant's)?
   checks.push(checkPersona());
+  checks.push(checkSendGuardrails());
+  checks.push(checkSkills());
+  checks.push(checkLocalData());
 
   // NotebookLM + media backends + disk
   const config = loadNotebooksConfig();
@@ -340,30 +422,49 @@ export function runDoctor(inputs: DoctorInputs): DoctorReport {
   checks.push(checkAuthWrites(inputs.lastAuthError ?? null));
   checks.push(checkDisk());
 
-  return { checks, healthy: !checks.some((c) => c.status === "fail") };
+  return finalize("daemon", checks);
 }
 
+/** What the filesystem-only mode cannot see: it needs the live connection. */
+export const OFFLINE_NOT_CHECKED = [
+  "conexión WhatsApp en vivo (session.connection)",
+  "escritura de credenciales en tiempo real (session.auth-writes)",
+  "sincronización de historial y cola de ingesta (db.history-sync, db.ingest)",
+  "NotebookLM y backends multimedia (notebooklm, media)",
+];
+
 /**
- * The checks that need nothing but the filesystem.
+ * The checks that need nothing but the filesystem. Never starts the daemon,
+ * never opens a socket, never writes a file — safe on a fixture home.
  *
- * `wacon doctor` used to run entirely through the daemon, so the one moment
- * you most need a diagnosis — the daemon won't start — was exactly the moment
- * the command failed too. The CLI falls back to this.
+ * Two callers. `wacon doctor --offline` asks for it explicitly: a daemon that
+ * is simply not running is fine there (it starts on demand). The fallback
+ * when the daemon does not answer passes `daemonUnreachable`: `wacon doctor`
+ * used to run entirely through the daemon, so the one moment you most need a
+ * diagnosis — the daemon won't start — was exactly when the command failed.
  */
-export function runOfflineDoctor(): DoctorReport {
-  const checks: CheckResult[] = [
-    {
+export function runOfflineDoctor(opts: { daemonUnreachable?: boolean } = {}): DoctorReport {
+  const checks: CheckResult[] = [];
+  if (opts.daemonUnreachable) {
+    checks.push({
+      id: "daemon.reachable",
       name: "Daemon",
       status: "fail",
       detail: "no responde — diagnóstico en modo offline (solo disco y archivos)",
-      fix: `Revisa el log: ${join(WACON_HOME, "daemon.log")}. Si el puerto está ocupado por un proceso colgado, ciérralo y reintenta.`,
-    },
-    checkDaemonProcess(null, "disconnected"),
+      fix: `Revisa el log (\`wacon daemon log\`, archivo ${join(WACON_HOME, "daemon.log")}) y reinícialo con \`wacon daemon-restart\`. Si el puerto está ocupado por un proceso colgado, ciérralo y reintenta.`,
+    });
+  }
+  checks.push(
+    checkDaemonProcess(null, "disconnected", { expectRunning: opts.daemonUnreachable === true }),
     checkSessionFiles(),
-    checkDisk(),
+    checkDatabaseFile(),
     checkPersona(),
-  ];
-  return { checks, healthy: false };
+    checkSendGuardrails(),
+    checkSkills(),
+    checkLocalData(),
+    checkDisk()
+  );
+  return finalize("offline", checks, OFFLINE_NOT_CHECKED);
 }
 
 export interface FixOutcome {
@@ -429,7 +530,7 @@ function checkPersona(): CheckResult {
   const resolution = resolvePersona();
   if (resolution.status === "refused") {
     return {
-      name: "Persona (tu voz)",
+      id: "persona", name: "Persona (tu voz)",
       status: "fail",
       detail: `${resolution.reason}: los envíos están bloqueados`,
       fix: "Instala la persona correcta de este tenant con `wacon persona --import <archivo>` (o corrige persona.md a mano).",
@@ -437,19 +538,30 @@ function checkPersona(): CheckResult {
   }
   const persona = resolution.persona;
   if (!persona) {
-    return { name: "Persona (tu voz)", status: "warn", detail: "no existe persona.md", fix: "Ejecuta `wacon init` para generarla desde tus mensajes." };
+    return { id: "persona", name: "Persona (tu voz)", status: "warn", detail: "no existe persona.md", fix: "Ejecuta `wacon init` para generarla desde tus mensajes." };
   }
   if (isTemplateBody(persona.body)) {
     return {
-      name: "Persona (tu voz)",
+      id: "persona", name: "Persona (tu voz)",
       status: "warn",
       detail: "sigue con la plantilla vacía",
       fix: "Ejecuta `wacon init` para redactar un borrador con tus datos reales, y luego edítalo a mano.",
     };
   }
+  if (resolution.activeTenant && !persona.tenant) {
+    // Applied today, but nothing ties it to this tenant: copied into another
+    // tenant's volume it would speak there too. --import binds it.
+    return {
+      id: "persona",
+      name: "Persona (tu voz)",
+      status: "warn",
+      detail: `persona.md no está vinculada a ningún tenant y este proceso sirve al tenant ${resolution.activeTenant}`,
+      fix: `Vincúlala reinstalándola (la importación la ata al tenant activo): \`wacon persona --import ${PERSONA_PATH}\`.`,
+    };
+  }
   const stats = persona.stats as { messageCount?: number } | null;
   const who = [persona.name, resolution.activeTenant ? `tenant ${resolution.activeTenant}` : null].filter(Boolean).join(", ");
-  return { name: "Persona (tu voz)", status: "ok", detail: `redactada${stats?.messageCount ? ` desde ${stats.messageCount} mensajes` : ""}${who ? ` (${who})` : ""}` };
+  return { id: "persona", name: "Persona (tu voz)", status: "ok", detail: `redactada${stats?.messageCount ? ` desde ${stats.messageCount} mensajes` : ""}${who ? ` (${who})` : ""}` };
 }
 
 /** Report the optional layer-2 media backends (transcription/vision). */
@@ -465,7 +577,7 @@ function checkMediaBackends(): CheckResult {
     const ok = cfg.transcription.binPath && existsSync(cfg.transcription.binPath) && cfg.transcription.modelPath && existsSync(cfg.transcription.modelPath);
     if (!ok) {
       return {
-        name: "Multimedia (backends)",
+        id: "media", name: "Multimedia (backends)",
         status: "warn",
         detail: "transcripción whispercpp configurada pero falta binPath/modelPath",
         fix: "Instala whisper.cpp y apunta transcription.binPath y modelPath en config.json, o pon backend 'none' para usar el bloque de audio nativo.",
@@ -475,7 +587,7 @@ function checkMediaBackends(): CheckResult {
   } else {
     if (!cfg.transcription.endpoint) {
       return {
-        name: "Multimedia (backends)",
+        id: "media", name: "Multimedia (backends)",
         status: "warn",
         detail: "transcripción openai-compatible sin endpoint",
         fix: "Define transcription.endpoint (URL /audio/transcriptions) en config.json, o usa backend 'none'.",
@@ -492,7 +604,7 @@ function checkMediaBackends(): CheckResult {
     parts.push("voz→no configurada");
   } else if (!cfg.tts.endpoint) {
     return {
-      name: "Multimedia (backends)",
+      id: "media", name: "Multimedia (backends)",
       status: "warn",
       detail: "tts openai-compatible sin endpoint",
       fix: "Define tts.endpoint (URL /audio/speech) y tts.apiKey en config.json, o pon tts.backend en 'none'.",
@@ -504,11 +616,11 @@ function checkMediaBackends(): CheckResult {
 
   if (cfg.tts.backend !== "none" && !ffmpeg) {
     return {
-      name: "Multimedia (backends)",
+      id: "media", name: "Multimedia (backends)",
       status: "warn",
       detail: parts.join(", "),
       fix: "Instala ffmpeg (o apunta ffmpegPath en config.json) para que las notas de voz lleven onda y duración exacta, y para poder mandar audios que no sean opus. Sin él las notas siguen enviándose.",
     };
   }
-  return { name: "Multimedia (backends)", status: "ok", detail: parts.join(", ") };
+  return { id: "media", name: "Multimedia (backends)", status: "ok", detail: parts.join(", ") };
 }

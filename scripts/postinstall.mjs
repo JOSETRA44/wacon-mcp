@@ -42,7 +42,7 @@ try {
     console.log(`\n  wacon: skills instaladas en ${target}\n    ${installed.join(", ")}`);
     console.log("  Tu agente ya sabe usar Wacon. Empieza con: wacon login\n");
   } else if (skipped.length > 0) {
-    console.log(`\n  wacon: skills ya presentes (${skipped.join(", ")}). Para actualizarlas: wacon skills install --force\n`);
+    console.log(`\n  wacon: skills ya presentes (${skipped.join(", ")}). Para actualizarlas: wacon skills --force\n`);
   }
 } catch {
   // Never break an install over this.

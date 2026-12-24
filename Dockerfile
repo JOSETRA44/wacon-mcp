@@ -39,7 +39,7 @@ COPY assets ./assets
 COPY skills ./skills
 COPY deploy/healthcheck.mjs ./deploy/healthcheck.mjs
 RUN chmod +x dist/index.js && ln -s /app/dist/index.js /usr/local/bin/wacon \
-    && mkdir -p /data && chown node:node /data
+    && mkdir -p /data && chown node:node /data && chmod 700 /data
 USER node
 VOLUME /data
 EXPOSE 8317

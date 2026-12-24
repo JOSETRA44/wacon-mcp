@@ -33,11 +33,37 @@ describe("doctor", () => {
   it("runs offline without a daemon and still reports disk and credentials", async () => {
     const { runOfflineDoctor } = await loadDoctor(home);
     const report = runOfflineDoctor();
-    const names = report.checks.map((c) => c.name);
-    expect(names).toContain("Espacio en disco");
-    expect(names).toContain("Credenciales de sesión");
-    // Offline is never a clean bill of health — the daemon is down by definition.
+    const ids = report.checks.map((c) => c.id);
+    expect(ids).toContain("disk");
+    expect(ids).toContain("session.creds");
+    expect(report.mode).toBe("offline");
+    // An explicit --offline run says what it could not see instead of
+    // pretending: a clean offline report is not a verified connection.
+    expect(report.notChecked.join(" ")).toMatch(/session\.connection/);
+  });
+
+  it("the fallback for a daemon that does not answer is never a clean bill of health", async () => {
+    const { runOfflineDoctor } = await loadDoctor(home);
+    const report = runOfflineDoctor({ daemonUnreachable: true });
+    expect(report.checks[0]).toMatchObject({ id: "daemon.reachable", status: "fail" });
     expect(report.healthy).toBe(false);
+  });
+
+  it("an empty home (fresh install) is reported as pending work, each item with its Fix", async () => {
+    const { runOfflineDoctor } = await loadDoctor(home);
+    const report = runOfflineDoctor();
+    const byId = Object.fromEntries(report.checks.map((c) => [c.id, c]));
+    // Nothing linked yet: warnings that point at `wacon login`/`wacon init`, not failures.
+    for (const id of ["session.creds", "db.file", "persona"]) {
+      expect(byId[id].status, id).toBe("warn");
+      expect(byId[id].fix, id).toMatch(/wacon (login|init)/);
+    }
+    expect(byId["daemon.process"].status).toBe("ok"); // not running is fine when not expected
+    // healthy depends only on real failures. The disk check reflects the machine
+    // (a small tmpfs /tmp fails it), so the verdict is derived, never assumed.
+    const failing = report.checks.filter((c) => c.status === "fail").map((c) => c.id);
+    expect(failing.filter((id) => id !== "disk")).toEqual([]);
+    expect(report.healthy).toBe(failing.length === 0);
   });
 
   it("flags a zero-byte creds.json as a failure, not a warning", async () => {

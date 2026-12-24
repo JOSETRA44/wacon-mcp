@@ -140,10 +140,13 @@ También existe un endpoint HTTP local en `http://127.0.0.1:8317/mcp`. Requiere 
 
 ### Skills incluidas
 
-El paquete contiene dos guías para agentes:
+El paquete contiene tres guías para agentes, versionadas con el paquete (`metadata.version` en cada `SKILL.md`):
 
+- **`wacon`** (`/wacon`): la puerta de entrada. El agente la lee primero: trae el **contrato de seguridad numerado** (nunca enviar sin confirmación, destinatario exacto, aislamiento por tenant y persona, datos locales, límites, diagnosticar antes de reparar, no inventar), el bucle de trabajo con cuándo parar y preguntar, y a qué guía ir según la intención. El detalle del diagnóstico y de personas/tenants está en `skills/wacon/references/`, y el agente solo lo lee cuando lo necesita.
 - **`wacon-whatsapp`**: conversaciones, respuestas, archivos y seguimiento.
 - **`wacon-knowledge`**: análisis, perfiles, hechos y memoria episódica.
+
+Cada regla del contrato dice cómo se comprueba: con un chequeo de `wacon doctor`, con la prueba que demuestra que el daemon la impone, o como conducta que el código no puede imponer. Los tests verifican que todo lo que cita el contrato existe.
 
 ```bash
 wacon skills                   # Instala las skills sin sobrescribir las existentes
@@ -314,12 +317,16 @@ La guía [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) explica cómo escalar de 1 a N
 ## Diagnóstico
 
 ```bash
-wacon doctor
+wacon doctor --offline   # solo disco y archivos: no arranca el daemon ni toca WhatsApp
+wacon doctor             # diagnóstico completo a través del daemon
+wacon doctor --fix       # aplica las reparaciones seguras (respaldo de credenciales, daemon.json obsoleto)
 wacon errors --tail 20
 wacon daemon log
 ```
 
-`wacon doctor` comprueba el estado local y las integraciones. Para reiniciar el daemon puedes usar `wacon daemon-restart`. Si necesitas volver a vincular la cuenta, revisa primero el diagnóstico y luego ejecuta `wacon login`.
+`wacon doctor` revisa la sesión (conexión y credenciales en disco), el daemon, la base de datos (integridad SQLite), la persona de la cuenta o tenant, las salvaguardas de envío (un `config.json` inválido se ignora entero, así que se marca como fallo), las skills instaladas frente a las del paquete, la exposición de los datos locales, NotebookLM y el disco. Cada aviso o fallo trae una línea `Fix:` con la acción concreta. Con `--json` cada chequeo lleva un `id` estable (`session.creds`, `db.file`, `persona`, `skills`…), `status` y `fix`; el informe incluye `healthy`, un resumen y, en modo offline, `notChecked` con lo que ese modo no puede ver. El comando sale con código 1 cuando hay algún fallo.
+
+Para reiniciar el daemon puedes usar `wacon daemon-restart`. Si necesitas volver a vincular la cuenta, revisa primero el diagnóstico y luego ejecuta `wacon login`.
 
 ## Desarrollo
 
@@ -340,6 +347,8 @@ npm link
 | `npm run check` | Ejecutar tipos, pruebas y compilación. |
 
 Las notas de arquitectura y diseño están en [wacon-docs](https://github.com/JOSETRA44/wacon-mcp/tree/main/wacon-docs). Para preparar una versión y configurar la publicación, consulta la [guía de releases](https://github.com/JOSETRA44/wacon-mcp/blob/main/docs/RELEASING.md). El experimento que evaluó sustituir la dependencia opcional `sharp` por decodificadores sin nativos, con sus mediciones, está en [docs/EXPERIMENTO-SHARP.md](docs/EXPERIMENTO-SHARP.md).
+
+`node scripts/fixtures/doctor-homes.mjs <carpeta>` genera dos `WACON_HOME` de prueba (uno sano y uno roto) para `wacon doctor --offline`, sin WhatsApp real; [docs/PRUEBA-SESION-LIMPIA.md](docs/PRUEBA-SESION-LIMPIA.md) explica cómo usarlos para comprobar que un agente sin contexto sigue las skills y su contrato de seguridad. Al subir la versión del paquete, actualiza también `metadata.version` en cada `skills/*/SKILL.md` (un test lo exige).
 
 Para reportar un problema, incluye la versión de Wacon, Node.js, el sistema operativo y los pasos para reproducirlo en [Issues](https://github.com/JOSETRA44/wacon-mcp/issues). Elimina teléfonos, mensajes privados, tokens y credenciales de los registros que compartas.
 

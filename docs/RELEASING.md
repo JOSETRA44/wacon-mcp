@@ -11,7 +11,7 @@ npm pack --dry-run --ignore-scripts
 npm pack
 ```
 
-Revisa que el paquete incluya `dist/index.js`, `dist/daemon.js`, los stickers, las dos skills, el script de instalación, README y licencia. La lista `files` limita el contenido publicado; no añadas sesiones, bases de datos ni credenciales.
+Revisa que el paquete incluya `dist/index.js`, `dist/daemon.js`, los stickers, las tres skills (`wacon` con su carpeta `references/`, `wacon-whatsapp`, `wacon-knowledge`), el script de instalación, README y licencia. La lista `files` limita el contenido publicado; no añadas sesiones, bases de datos ni credenciales.
 
 Prueba el archivo generado en una carpeta temporal fuera del repositorio:
 
@@ -61,7 +61,7 @@ El workflow usa OIDC con `id-token: write`; no necesita `NPM_TOKEN`. Esta vincul
 
 Para cada nueva versión:
 
-1. Actualiza `package.json` y `package-lock.json` juntos con `npm version patch --no-git-tag-version` (o `minor` / `major`).
+1. Actualiza `package.json` y `package-lock.json` juntos con `npm version patch --no-git-tag-version` (o `minor` / `major`). Pon la misma versión en `metadata.version` de cada `skills/*/SKILL.md`: `wacon doctor` la compara con las skills instaladas para avisar de las desactualizadas, y `tests/skills.test.ts` falla si no coinciden.
 2. Ejecuta las validaciones y sube los cambios revisados al repositorio.
 3. Espera a que CI pase en Windows y Linux con Node 22 y 24.
 4. Crea una GitHub Release con tag `v<version>`, por ejemplo `v0.4.1`, apuntando al commit validado.

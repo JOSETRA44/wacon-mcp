@@ -39,7 +39,7 @@ let transport;
 try {
   assert.equal(execFileSync(process.execPath, [cli, "--version"], { env, encoding: "utf8", timeout: 15000 }).trim(), pkg.version);
   assert.match(execFileSync(process.execPath, [cli, "--help"], { env, encoding: "utf8", timeout: 15000 }), /mcp/);
-  for (const file of ["dist/daemon.js", "assets/stickers/cats/manifest.json", "skills/wacon-whatsapp/SKILL.md", "skills/wacon-knowledge/SKILL.md", "scripts/postinstall.mjs"]) {
+  for (const file of ["dist/daemon.js", "assets/stickers/cats/manifest.json", "skills/wacon/SKILL.md", "skills/wacon/references/doctor.md", "skills/wacon/references/personas-y-tenants.md", "skills/wacon-whatsapp/SKILL.md", "skills/wacon-knowledge/SKILL.md", "scripts/postinstall.mjs"]) {
     assert.ok(existsSync(join(root, file)), `Missing package asset: ${file}`);
   }
   // No native SQLite any more: the store runs on Node's built-in node:sqlite.

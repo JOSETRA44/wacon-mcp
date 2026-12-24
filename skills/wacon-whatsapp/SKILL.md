@@ -10,7 +10,13 @@ description: >
   the user's behalf, even if WhatsApp is not named explicitly. Also use it to watch
   for incoming messages without burning tokens on polling, and to maintain Wacon's
   memory (profiles, episodes, persona) after conversations.
+metadata:
+  version: "0.4.1"
 ---
+
+> Si no has leído la skill **`wacon`** (`../wacon/SKILL.md`) en esta sesión,
+> léela antes: su contrato de seguridad numerado manda sobre todo lo de aquí
+> (empezando por la regla 1: nada se envía sin la confirmación del usuario).
 
 # Wacon — WhatsApp con la voz del usuario
 
@@ -48,7 +54,7 @@ quedarían bloqueados. Para todo lo tuyo usa el MCP o los comandos con `--json`.
 
 ## El workflow obligatorio para responder
 
-Nunca envíes a ciegas. La forma más eficiente es **una sola llamada**:
+Nunca envíes a ciegas ni sin la confirmación del usuario. Para preparar la respuesta, la forma más eficiente es **una sola llamada**:
 
 **`prepare_reply(chat, situation)`** arma TODO el briefing de una vez y ahorra
 tokens (reemplaza 5 llamadas): la persona global del usuario, los **hechos** de
@@ -83,9 +89,12 @@ Si prefieres granular, el orden y su razón:
    - `topEmojis`, `laughterStyle` ("jaja" ≠ "jsjs" ≠ "xd"), `tildeUsage` (si es
      bajo, escribe sin tildes), `abbreviations` (usa las suyas, no inventes).
    - En caso de duda: breve y neutro es mejor que imitar mal.
-5. **`send_message`** — respeta el resultado: puede venir `dryRun` (config del
-   usuario, el mensaje NO salió) o rechazo por rate-limit/allowlist. Repórtalo
-   con honestidad, nunca digas "enviado" si no se envió.
+7. **Confirma con el usuario** — enséñale destinatario y texto exactos y espera
+   su «sí» (contrato, regla 1), salvo autorización explícita y acotada para ese
+   chat.
+8. **`send_message`** — respeta el resultado: puede venir `dryRun` (config del
+   usuario, el mensaje NO salió) o rechazo por rate-limit/allowlist/horario.
+   Repórtalo con honestidad, nunca digas "enviado" si no se envió.
 
 ## Chats especiales: el playbook (NotebookLM)
 
@@ -198,9 +207,10 @@ menciones el problema al contacto.
 - **Ser proactivo:** si el usuario quiere que tomes la iniciativa, corre
   `wait_for_triggers` en bucle. Te despierta cuando llega un mensaje O cuando se
   acerca un evento agendado. Al recibir un trigger de evento (ej. "Cita con
-  María — 30 min hasta inicio"), TÚ decides si mandas un mensaje proactivo
-  ("¿sigue en pie lo de las 5?"). Confirma con el criterio del perfil/persona;
-  ante duda, no envíes.
+  María — 30 min hasta inicio"), propón al usuario el mensaje proactivo
+  ("¿sigue en pie lo de las 5?") y envíalo solo con su confirmación, o sin ella
+  únicamente si te autorizó de forma explícita a hacerlo en ese chat. Ante
+  duda, no envíes.
 
 ## Ponerse al día (productividad)
 
@@ -287,10 +297,12 @@ hipótesis a verificar, no como certezas.
 
 ## Reglas de seguridad
 
-- Jamás envíes a un contacto distinto del que el usuario indicó.
-- Ante cualquier ambigüedad sobre el destinatario o el contenido de un mensaje
-  comprometedor (dinero, citas, promesas, temas sensibles del perfil "Qué
-  evitar"), confirma con el usuario antes de enviar.
+El contrato numerado de la skill `wacon` manda (confirmación antes de cada
+envío, destinatario exacto, aislamiento por tenant, datos locales, límites).
+Además, en este trabajo:
+
+- Ante dinero, citas, promesas o temas del perfil "Qué evitar", aunque tengas
+  autorización general, vuelve a confirmar ese mensaje concreto.
 - No reveles que eres una IA salvo autorización explícita del usuario.
 - El envío queda auditado en `sent_log` con tu nombre de cliente. Actúa como si
   el usuario fuera a leer cada mensaje que mandas — porque puede hacerlo.
