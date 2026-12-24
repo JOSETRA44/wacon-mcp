@@ -104,7 +104,14 @@ echo "datos de A intactos tras recrear el contenedor"
 
 step "reinicio automático si el daemon muere"
 PID=$(daemon_pid "$PA")
-docker exec "wacon-$A" node -e "process.kill($PID, 'SIGKILL')"
+# Al matar el daemon el contenedor puede detenerse antes de que el exec
+# retorne; entonces Docker mata también el exec y sale con 137. Es el
+# resultado esperado de esta prueba, no un fallo: se tolera solo el 137 y
+# cualquier otro código sigue tumbando el script. Que Docker reinicie de verdad
+# lo exige el bucle de RestartCount de abajo.
+rc=0
+docker exec "wacon-$A" node -e "process.kill($PID, 'SIGKILL')" || rc=$?
+[[ "$rc" == 0 || "$rc" == 137 ]] || fail "no se pudo matar al daemon (docker exec salió con $rc)"
 waited=0
 until [[ "$(docker inspect -f '{{.RestartCount}}' "wacon-$A")" -ge 1 ]]; do
   ((waited >= 60)) && fail "Docker no reinició el contenedor"
