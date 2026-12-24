@@ -25,7 +25,10 @@ export const DAEMON_INFO_PATH = join(WACON_HOME, "daemon.json");
 export const DAEMON_LOG_PATH = join(WACON_HOME, "daemon.log");
 
 export function ensureDirs(): void {
+  // Owner-only: the session in auth/ is the whole WhatsApp account, and the
+  // DB holds every message. The mode applies only when a directory is created;
+  // `wacon doctor` (data.local) flags older installs that are still open.
   for (const dir of [WACON_HOME, AUTH_DIR, PROFILES_DIR]) {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 }

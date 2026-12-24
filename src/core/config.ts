@@ -72,6 +72,24 @@ const ConfigSchema = z.object({
 
 export type WaconConfig = z.infer<typeof ConfigSchema>;
 
+/**
+ * Read config.json without side effects (no defaults written, nothing
+ * created) and say why it was rejected. loadConfig() falls back to defaults
+ * on a broken file, which silently drops the user's allowedChats and dryRun;
+ * the doctor uses this to make that visible.
+ */
+export function inspectConfig(): { exists: boolean; config: WaconConfig; error: string | null } {
+  if (!existsSync(CONFIG_PATH)) return { exists: false, config: ConfigSchema.parse({}), error: null };
+  try {
+    const parsed = ConfigSchema.safeParse(JSON.parse(readFileSync(CONFIG_PATH, "utf8")));
+    if (parsed.success) return { exists: true, config: parsed.data, error: null };
+    const issues = parsed.error.issues.map((i) => `${i.path.join(".") || "raíz"}: ${i.message}`).join("; ");
+    return { exists: true, config: ConfigSchema.parse({}), error: issues };
+  } catch (err) {
+    return { exists: true, config: ConfigSchema.parse({}), error: `JSON inválido: ${(err as Error).message}` };
+  }
+}
+
 export function loadConfig(): WaconConfig {
   ensureDirs();
   if (!existsSync(CONFIG_PATH)) {

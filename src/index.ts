@@ -771,33 +771,43 @@ program
 
 program
   .command("doctor")
-  .description("Diagnose Wacon: WhatsApp, DB, daemon, NotebookLM, disk")
+  .description("Diagnose Wacon (session, daemon, DB, persona, send guardrails, skills, local data, disk); every problem comes with a Fix")
   .option("--fix", "apply the safe automatic repairs (restore creds backup, clear stale daemon.json)", false)
-  .action(async (opts: { fix?: boolean }) => {
+  .option("--offline", "filesystem-only checks: never starts the daemon nor touches WhatsApp (safe on a copy or fixture of WACON_HOME)", false)
+  .action(async (opts: { fix?: boolean; offline?: boolean }) => {
     try {
-      if (opts.fix) {
-        const outcomes = applyFixes();
-        for (const o of outcomes) {
+      const fixesApplied = opts.fix ? applyFixes() : undefined;
+      if (fixesApplied && !isJsonMode()) {
+        for (const o of fixesApplied) {
           console.log(`${o.applied ? pc.green("✓") : pc.yellow("–")} ${pc.bold(o.action)}: ${o.detail}`);
         }
         console.log("");
       }
-      // Diagnosing a daemon that won't start is the whole point of doctor, so
-      // fall back to the filesystem-only checks instead of failing outright.
       let report;
-      try {
-        report = await client.doctor();
-      } catch {
-        console.log(pc.yellow("El daemon no responde — diagnóstico offline (solo disco y archivos).\n"));
+      if (opts.offline) {
         report = runOfflineDoctor();
+      } else {
+        // Diagnosing a daemon that won't start is the whole point of doctor, so
+        // fall back to the filesystem-only checks instead of failing outright.
+        try {
+          report = await client.doctor();
+        } catch {
+          if (!isJsonMode()) console.log(pc.yellow("El daemon no responde — diagnóstico offline (solo disco y archivos).\n"));
+          report = runOfflineDoctor({ daemonUnreachable: true });
+        }
       }
-      emit(report, () => {
+      // Scripts and agents branch on the exit code; the report says why.
+      if (!report.healthy) process.exitCode = 1;
+      emit(fixesApplied ? { ...report, fixesApplied } : report, () => {
         for (const check of report.checks) {
           const icon = check.status === "ok" ? pc.green("✓") : check.status === "warn" ? pc.yellow("⚠") : pc.red("✗");
-          console.log(`${icon} ${pc.bold(check.name)}: ${check.detail}`);
-          if (check.fix) console.log(pc.dim(`    → ${check.fix}`));
+          console.log(`${icon} ${pc.bold(check.name)} ${pc.dim(`[${check.id}]`)}: ${check.detail}`);
+          if (check.fix) console.log(`    ${check.status === "ok" ? pc.dim(`Fix: ${check.fix}`) : `Fix: ${check.fix}`}`);
         }
-        console.log(report.healthy ? pc.green("\nTodo lo esencial funciona.") : pc.red("\nHay problemas que resolver."));
+        const { ok, warn, fail } = report.summary;
+        console.log(pc.dim(`\n${ok} ok · ${warn} avisos · ${fail} fallos (modo ${report.mode})`));
+        if (report.notChecked.length > 0) console.log(pc.dim(`sin verificar en este modo: ${report.notChecked.join("; ")}`));
+        console.log(report.healthy ? pc.green("Todo lo esencial funciona.") : pc.red("Hay problemas que resolver: aplica cada Fix y vuelve a ejecutar wacon doctor."));
       });
     } catch (err) {
       die(err);

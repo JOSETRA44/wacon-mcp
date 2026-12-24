@@ -10,7 +10,13 @@ description: >
   perfiles", after a fresh WhatsApp login or a big history sync, or when a reply
   came out generic because the memory was thin. This is the ANALYSIS job — for
   actually reading and sending messages as the user, use wacon-whatsapp instead.
+metadata:
+  version: "0.4.1"
 ---
+
+> Si no has leído la skill **`wacon`** (`../wacon/SKILL.md`) en esta sesión,
+> léela antes: trae el contrato de seguridad y el diagnóstico con
+> `wacon doctor --offline --json`.
 
 # Wacon — construir la base de conocimiento
 
@@ -28,7 +34,7 @@ Nunca lances `wacon chat`: es interactivo, para humanos, y te bloquearía.
 ## El flujo
 
 ### 1. Comprueba que hay con qué trabajar
-`whatsapp_status` (¿conectado? ¿cuántos mensajes?) y `wacon_doctor` si algo falla. Sin historial sincronizado no hay nada que analizar.
+`whatsapp_status` (¿conectado? ¿cuántos mensajes?) y, si algo falla, `wacon_doctor` (o `wacon doctor --offline --json`): aplica el `fix` de cada chequeo en `fail` antes de seguir. Sin historial sincronizado no hay nada que analizar.
 
 ### 2. Dispara la fuerza bruta (gratis)
 `run_bulk_analysis({ mode })` — corre en el daemon y responde al instante:

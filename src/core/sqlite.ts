@@ -78,7 +78,7 @@ let sqliteModule: typeof NodeSqlite | undefined;
  * Node 22's one-off "SQLite is an experimental feature" warning (Node 24+ no
  * longer prints it) can be kept off the CLI's stderr.
  */
-function loadSqlite(): typeof NodeSqlite {
+export function loadSqlite(): typeof NodeSqlite {
   if (sqliteModule) return sqliteModule;
   const original = process.emitWarning;
   process.emitWarning = function (this: unknown, warning: string | Error, ...rest: unknown[]) {

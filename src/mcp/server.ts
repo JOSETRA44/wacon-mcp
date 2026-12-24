@@ -770,7 +770,7 @@ export function buildMcpServer(api: WaconApi, clientLabel = "mcp", opts: { tools
     {
       title: "Diagnose the Wacon environment",
       description:
-        "Check that everything Wacon depends on is healthy: WhatsApp session, local database, daemon, NotebookLM (nlm CLI auth + mapped notebooks exist), and disk space. Returns each check with ok/warn/fail and a suggested fix. Run this when something isn't working, or before relying on the playbook for the first time.",
+        "Check that everything Wacon depends on is healthy: WhatsApp session and stored credentials, daemon, local database, this tenant's persona, send guardrails (dryRun, allowlist, limits), installed agent skills, local-data exposure, NotebookLM and disk. Each check has a stable id, ok/warn/fail and, on every warn/fail, one concrete `fix` to apply. `healthy` is false when any check fails. Run it first when something isn't working, then apply the fixes in order and run it again.",
       inputSchema: {},
     },
     async () => json(await api.doctor())
