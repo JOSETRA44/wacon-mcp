@@ -10,7 +10,7 @@ tags: [wacon, roadmap]
 - [x] Sync de historial a SQLite FTS5
 - [x] Perfiles Markdown + persona ([[Sistema-de-Memoria]])
 - [x] [[Analyzer]] v2: idioma, pronombres, tildes, abreviaciones, dinámica
-- [x] [[RAG-Hibrido]]: vectores locales + BM25 + recencia (RRF)
+- [x] [[RAG-Hibrido]]: vectores locales + BM25 (RRF; pesos medidos en docs/EXPERIMENTO-RAG.md)
 - [x] [[Episodios]] con consolidación agéntica
 - [x] [[Skill-para-Agentes]]
 - [x] [[Atencion-y-Tokens]]: long-poll, triaje por prioridad, cursor, predicción Poisson, digest, presencia/sigilo
