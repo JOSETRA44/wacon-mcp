@@ -115,8 +115,8 @@ export async function ensureDaemon(): Promise<DaemonInfo> {
   child.unref();
   closeSync(logFd); // the child holds its own handle
 
-  // A daemon that dies at boot (e.g. a native module built for another Node
-  // version) used to leave the CLI waiting the full 30s for nothing.
+  // A daemon that dies at boot (e.g. a Node too old to have node:sqlite)
+  // used to leave the CLI waiting the full 30s for nothing.
   let exitCode: number | null = null;
   child.on("exit", (code) => {
     exitCode = code ?? -1;
@@ -142,18 +142,13 @@ function describeBootCrash(code: number, logOffset: number): string {
   } catch {
     // unreadable log — fall back to the generic message below
   }
-  // Native SQLite failed to load. Since better-sqlite3 v13 the binary is
-  // N-API (ABI-stable) and ships inside the npm package itself, so this no
-  // longer means "your Node is too new": it means the installed copy is
-  // stale or damaged — typically a pre-0.4.1 install whose binary was
-  // downloaded/compiled for a different Node, or an interrupted install.
-  // The fix is a clean reinstall, not hunting for per-ABI prebuilds.
-  if (/NODE_MODULE_VERSION|ERR_DLOPEN_FAILED|Could not locate the bindings file/.test(tail)) {
+  // SQLite is Node's own node:sqlite (no native addon any more), so the
+  // only way it fails to load is a Node older than the one engines asks for:
+  // npm only warns about engines, it does not stop the install.
+  if (/necesita el módulo integrado node:sqlite|ERR_UNKNOWN_BUILTIN_MODULE|No such built-in module: node:sqlite/.test(tail)) {
     return (
-      `El daemon no arrancó: no se pudo cargar el módulo nativo de SQLite (Node ${process.version}, ${process.platform}-${process.arch}).\n` +
-      `Suele ser una instalación antigua o dañada. Reinstala la versión actual y vuelve a intentarlo:\n` +
-      `  npm install -g @josetra/wacon@latest\n` +
-      `Si persiste, ejecuta \`wacon doctor\` y comparte su salida.`
+      `El daemon no arrancó: este Node (${process.version}) no incluye node:sqlite, que Wacon usa como base de datos.\n` +
+      `Instala Node.js 22.18.0 o superior (LTS 22 o 24) y vuelve a intentarlo.`
     );
   }
   if (/ENOSPC/.test(tail)) {

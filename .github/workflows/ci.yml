@@ -21,11 +21,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      # Same npm as the publish workflow. npm 10 (bundled with Node 22)
-      # ignores better-sqlite3 v13's "gypfile": false on Windows and runs
-      # an implicit node-gyp rebuild for a binary that already ships in
-      # the package (npm/cli#9837); its old node-gyp then fails to find
-      # Visual Studio on current runner images.
+      # Same npm as the publish workflow (Node 22 bundles npm 10).
       - name: Install npm 11
         run: npm install -g npm@11
       - run: npm ci
@@ -42,10 +38,11 @@ jobs:
           # red on Node 22 since 0.4.0. The tarball name is on disk instead.
           npm pack --ignore-scripts
           package_file=$(ls -t josetra-wacon-*.tgz | head -n 1)
-          # --ignore-scripts on purpose: the SQLite binary ships inside the
-          # better-sqlite3 package (N-API, since v13), so a user install must
-          # work even when no install script runs and no build tools exist.
-          # If a native dependency ever goes back to download/compile at
-          # install time, this step goes red.
+          # --ignore-scripts on purpose: SQLite is Node's built-in node:sqlite
+          # and nothing in the tree needs to download or compile at install
+          # time, so a user install must work with no install script and no
+          # build tools. The smoke opens a better-sqlite3-era database through
+          # the installed daemon (network blocked); if a native dependency
+          # comes back, or the store stops reading old files, this goes red.
           npm install --ignore-scripts --prefix "$RUNNER_TEMP/wacon-smoke" "$PWD/$package_file"
           node scripts/smoke-package.mjs "$RUNNER_TEMP/wacon-smoke/node_modules/@josetra/wacon"
