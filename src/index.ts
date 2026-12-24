@@ -718,17 +718,52 @@ program
 
 program
   .command("persona")
-  .description("Show your global voice profile (persona.md)")
-  .action(async () => {
+  .description("Show this account's persona (persona.md), or install one with --import")
+  .option("--import <file>", "install a persona (profile + voice) from a Markdown file; '-' reads stdin. Bound to WACON_TENANT when set")
+  .action(async (opts: { import?: string }) => {
     try {
-      const persona = await client.getPersona();
-      if (!persona) {
-        console.log(pc.yellow("No persona yet. Run `wacon init` after your history syncs."));
+      if (opts.import) {
+        // Local file work, no daemon needed: the daemon reads persona.md on
+        // every call, so the new persona applies to the next reply or send.
+        const { importPersona } = await import("./memory/persona.js");
+        const { readFileSync } = await import("node:fs");
+        const source = readFileSync(opts.import === "-" ? 0 : opts.import, "utf8");
+        const res = importPersona(source);
+        emit({ ok: true, path: PERSONA_PATH, tenant: res.activeTenant, persona: res.persona }, () => {
+          console.log(pc.green(`✔ persona instalada${res.persona?.name ? ` (${res.persona.name})` : ""}${res.activeTenant ? ` para el tenant '${res.activeTenant}'` : ""}`));
+          console.log(pc.dim(`file: ${PERSONA_PATH}`));
+        });
         return;
       }
-      if (persona.stats) console.log(pc.dim(JSON.stringify(persona.stats, null, 2)));
-      console.log(`\n${persona.body}`);
-      console.log(pc.dim(`\nfile: ${PERSONA_PATH}`));
+      const view = await client.getPersona();
+      emit(view, () => {
+        if (view.tenant) console.log(pc.dim(`tenant: ${view.tenant}`));
+        if (view.status === "refused") {
+          console.log(pc.red(`✖ persona.md no se aplica: ${view.warning}`));
+          console.log(pc.red("  Los envíos están bloqueados hasta corregirla (wacon persona --import <archivo>)."));
+          return;
+        }
+        if (!view.persona) {
+          console.log(pc.yellow("No persona yet. Run `wacon init` after your history syncs."));
+          return;
+        }
+        const p = view.persona;
+        if (p.name) console.log(pc.bold(p.name));
+        if (p.tone) console.log(`tono: ${p.tone}`);
+        for (const rule of p.instructions) console.log(`- ${rule}`);
+        const l = view.limits;
+        console.log(
+          pc.dim(
+            `límites: ${l.sendRateLimitPerMinute}/min` +
+              (l.maxMessageChars ? ` · máx. ${l.maxMessageChars} caracteres` : "") +
+              (l.activeHours ? ` · horario ${l.activeHours.start}–${l.activeHours.end}${l.activeHours.timezone ? ` ${l.activeHours.timezone}` : ""}` : "") +
+              (view.canSendNow ? "" : ` · ahora NO se puede enviar: ${view.blockedReason}`)
+          )
+        );
+        if (p.stats) console.log(pc.dim(JSON.stringify(p.stats, null, 2)));
+        console.log(`\n${p.body}`);
+        console.log(pc.dim(`\nfile: ${PERSONA_PATH}`));
+      });
     } catch (err) {
       die(err);
     }

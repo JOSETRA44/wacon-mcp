@@ -8,6 +8,13 @@ import { mkdirSync } from "node:fs";
  */
 export const WACON_HOME = process.env.WACON_HOME ?? join(homedir(), ".wacon");
 
+/**
+ * The tenant this process serves (one tenant = one WACON_HOME = one WhatsApp
+ * account). Set by deploy/tenant/compose.yaml; unset on a personal install.
+ * Read once, like WACON_HOME, so a process can never switch tenants midway.
+ */
+export const WACON_TENANT: string | null = process.env.WACON_TENANT?.trim() || null;
+
 export const AUTH_DIR = join(WACON_HOME, "auth");
 export const PROFILES_DIR = join(WACON_HOME, "profiles");
 export const DB_PATH = join(WACON_HOME, "wacon.db");

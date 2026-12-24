@@ -22,6 +22,8 @@ El contexto compartido (planes, promesas, temas en curso) se recupera con búsqu
 
 La voz **global** del usuario + reglas duras para agentes ("no reveles que eres IA", "no comprometas dinero"). Semillada por `wacon init` desde TODOS los mensajes salientes; el usuario la edita a mano y es la máxima autoridad.
 
+**Persona por tenant.** Un tenant es un `WACON_HOME`, así que cada tenant tiene su propia `persona.md`. Su cabecera admite un perfil opcional (`name`, `tone`, `instructions`, `limits`) y `tenant:` para vincularla a un tenant: el proceso solo la aplica si su `WACON_TENANT` coincide; si no, la rechaza (`status: refused`), no la muestra y bloquea los envíos. `wacon init` reescribe solo `stats`/`styleSummary` y conserva el perfil. Se instala validada con `wacon persona --import` (o `deploy/wacon-tenant persona <id> <archivo>`). Detalle en `docs/DEPLOYMENT.md`.
+
 > [!tip] Por qué Markdown y no una DB
 > Los perfiles son contratos entre humano y agentes. Ambos deben poder leerlos, corregirlos y versionarlos (git). La parte que sí necesita índices (mensajes, vectores) vive en SQLite.
 

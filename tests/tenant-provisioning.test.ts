@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,7 +26,13 @@ writeFileSync(
 echo "$*" >> "${log}"
 case "$1" in
   inspect) echo "\${FAKE_HEALTH:-running healthy}" ;;
-  exec) echo '{"healthy":true,"state":"waiting_qr","needsLink":true}' ;;
+  exec)
+    # exec -i <contenedor> ...: guarda lo que se le envía por stdin, por contenedor.
+    if [[ "$2" == "-i" ]]; then
+      cat > "${log}.stdin.$3"
+      if [[ -n "\${FAKE_EXEC_FAIL:-}" ]]; then echo "error: rechazada" >&2; exit 1; fi
+    fi
+    echo '{"healthy":true,"state":"waiting_qr","needsLink":true}' ;;
 esac
 exit 0
 `
@@ -34,12 +40,17 @@ exit 0
 chmodSync(join(bin, "docker"), 0o755);
 
 function tenant(...args: string[]) {
+  return tenantWith({}, ...args);
+}
+function tenantWith(extra: Record<string, string>, ...args: string[]) {
   const r = spawnSync("bash", [SCRIPT, ...args], {
     encoding: "utf8",
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, WACON_TENANTS_DIR: registry, WACON_PORT_BASE: "19000" },
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, WACON_TENANTS_DIR: registry, WACON_PORT_BASE: "19000", ...extra },
   });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
+/** What `docker exec -i wacon-<id>` received on stdin (null: nothing was sent to it). */
+const sentTo = (id: string) => (existsSync(`${log}.stdin.wacon-${id}`) ? readFileSync(`${log}.stdin.wacon-${id}`, "utf8") : null);
 const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : []);
 const envOf = (id: string) => readFileSync(join(registry, id, "tenant.env"), "utf8");
 const portOf = (id: string) => Number(/^WACON_TENANT_PORT=(\d+)$/m.exec(envOf(id))![1]);
@@ -51,6 +62,7 @@ describe.skipIf(process.platform === "win32")("wacon-tenant (provisioning)", () 
   beforeEach(() => {
     rmSync(registry, { recursive: true, force: true });
     rmSync(log, { force: true });
+    for (const f of readdirSync(work)) if (f.startsWith("docker.log.stdin.")) rmSync(join(work, f), { force: true });
   });
 
   it("create registra el tenant con puerto único y lo arranca como proyecto propio", () => {
@@ -139,6 +151,95 @@ describe.skipIf(process.platform === "win32")("wacon-tenant (provisioning)", () 
     const one = tenant("status", "beto").out;
     expect(one).toMatch(/puerto:\s+19001/);
     expect(one).toMatch(/"needsLink":true/);
+  });
+
+  describe("persona por tenant", () => {
+    const personaFile = (name: string, content: string) => {
+      const p = join(work, name);
+      writeFileSync(p, content);
+      return p;
+    };
+    const personaAna = () => personaFile("ana.md", "---\ntenant: ana\nname: Ana\ninstructions:\n  - MARCA-ANA\n---\nVOZ-ANA\n");
+    const personaLibre = () => personaFile("libre.md", "---\nname: Beto\ninstructions:\n  - MARCA-BETO\n---\nVOZ-BETO\n");
+    const exec = (id: string) => `exec -i wacon-${id} wacon persona --import -`;
+
+    it("create --persona la envía solo al contenedor de ese tenant y guarda la copia", () => {
+      const ana = personaAna();
+      const beto = personaLibre();
+      expect(tenant("create", "ana", "--persona", ana).code).toBe(0);
+      expect(tenant("create", "beto", "--persona", beto).code).toBe(0);
+
+      expect(calls()).toEqual([composeCall("ana", "up -d"), exec("ana"), composeCall("beto", "up -d"), exec("beto")]);
+      expect(sentTo("ana")).toBe(readFileSync(ana, "utf8"));
+      expect(sentTo("beto")).toBe(readFileSync(beto, "utf8"));
+      expect(sentTo("ana")).not.toContain("MARCA-BETO");
+      expect(sentTo("beto")).not.toContain("MARCA-ANA");
+
+      expect(readFileSync(join(registry, "ana", "persona.md"), "utf8")).toContain("VOZ-ANA");
+      expect(statSync(join(registry, "ana", "persona.md")).mode & 0o077).toBe(0);
+      expect(existsSync(join(registry, "ana", "persona.pending"))).toBe(false);
+    });
+
+    it("una persona que declara otro tenant se rechaza sin crear nada ni tocar Docker", () => {
+      const r = tenant("create", "beto", "--persona", personaAna());
+      expect(r.code).not.toBe(0);
+      expect(r.err).toMatch(/declara 'tenant: ana' y no es del tenant 'beto'/);
+      expect(existsSync(join(registry, "beto"))).toBe(false);
+
+      expect(tenant("create", "beto", "--persona", join(work, "no-existe.md")).err).toMatch(/no puedo leer/);
+      expect(tenant("create", "beto", "--persona").err).toMatch(/--persona necesita un archivo/);
+      expect(calls()).toEqual([]);
+
+      tenant("create", "beto", "--no-start");
+      const again = tenant("persona", "beto", personaAna());
+      expect(again.code).not.toBe(0);
+      expect(calls()).toEqual([]);
+      expect(sentTo("beto")).toBeNull();
+    });
+
+    it("con --no-start la persona queda pendiente y se instala en el primer start", () => {
+      expect(tenant("create", "ana", "--no-start", "--persona", personaAna()).code).toBe(0);
+      expect(calls()).toEqual([]);
+      expect(existsSync(join(registry, "ana", "persona.pending"))).toBe(true);
+
+      expect(tenant("start", "ana").code).toBe(0);
+      expect(calls()).toEqual([composeCall("ana", "up -d"), exec("ana")]);
+      expect(sentTo("ana")).toContain("VOZ-ANA");
+      expect(existsSync(join(registry, "ana", "persona.pending"))).toBe(false);
+
+      // Later starts do not push it again (the volume already has it).
+      rmSync(log, { force: true });
+      tenant("start", "ana");
+      expect(calls()).toEqual([composeCall("ana", "up -d")]);
+    });
+
+    it("persona <id> <archivo> la instala en un tenant en marcha; si está parado, al arrancar", () => {
+      tenant("create", "beto", "--no-start");
+      expect(tenant("persona", "beto", personaLibre()).code).toBe(0);
+      expect(calls()).toEqual([`inspect -f {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}} wacon-beto`, exec("beto")]);
+      expect(readFileSync(join(registry, "beto", "persona.md"), "utf8")).toContain("VOZ-BETO");
+
+      rmSync(log, { force: true });
+      const stopped = tenantWith({ FAKE_HEALTH: "ausente -" }, "persona", "beto", personaLibre());
+      expect(stopped.code).toBe(0);
+      expect(stopped.out).toMatch(/se instalará al arrancarlo/);
+      expect(calls().filter((c) => c.startsWith("exec"))).toEqual([]);
+      expect(existsSync(join(registry, "beto", "persona.pending"))).toBe(true);
+    });
+
+    it("si el contenedor rechaza la persona, falla y no la guarda en el registro", () => {
+      tenant("create", "beto", "--no-start");
+      const r = tenantWith({ FAKE_EXEC_FAIL: "1" }, "persona", "beto", personaLibre());
+      expect(r.code).not.toBe(0);
+      expect(r.err).toMatch(/rechazó la persona/);
+      expect(existsSync(join(registry, "beto", "persona.md"))).toBe(false);
+    });
+
+    it("persona <id> sin archivo muestra la persona desde el contenedor de ese tenant", () => {
+      tenant("create", "ana", "--no-start");
+      expect(tenant("persona", "ana").code).toBe(0);
+      expect(calls()).toEqual(["exec wacon-ana wacon persona"]);
+    });
   });
 });
 

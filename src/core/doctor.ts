@@ -5,7 +5,7 @@ import type { Store } from "./store.js";
 import type { ConnectionState } from "./connection.js";
 import { loadNotebooksConfig } from "./notebooks-config.js";
 import { loadConfig } from "./config.js";
-import { readPersona, isTemplateBody } from "../memory/persona.js";
+import { resolvePersona, isTemplateBody } from "../memory/persona.js";
 import { WACON_HOME } from "./paths.js";
 import { findFfmpeg } from "../media/voice.js";
 import { describeHistorySync, readHistorySync, type HistorySyncState } from "./sync-state.js";
@@ -426,7 +426,16 @@ export function applyFixes(): FixOutcome[] {
  * one is a real problem — flag it instead of letting agents run on nothing.
  */
 function checkPersona(): CheckResult {
-  const persona = readPersona();
+  const resolution = resolvePersona();
+  if (resolution.status === "refused") {
+    return {
+      name: "Persona (tu voz)",
+      status: "fail",
+      detail: `${resolution.reason}: los envíos están bloqueados`,
+      fix: "Instala la persona correcta de este tenant con `wacon persona --import <archivo>` (o corrige persona.md a mano).",
+    };
+  }
+  const persona = resolution.persona;
   if (!persona) {
     return { name: "Persona (tu voz)", status: "warn", detail: "no existe persona.md", fix: "Ejecuta `wacon init` para generarla desde tus mensajes." };
   }
@@ -439,7 +448,8 @@ function checkPersona(): CheckResult {
     };
   }
   const stats = persona.stats as { messageCount?: number } | null;
-  return { name: "Persona (tu voz)", status: "ok", detail: `redactada${stats?.messageCount ? ` desde ${stats.messageCount} mensajes` : ""}` };
+  const who = [persona.name, resolution.activeTenant ? `tenant ${resolution.activeTenant}` : null].filter(Boolean).join(", ");
+  return { name: "Persona (tu voz)", status: "ok", detail: `redactada${stats?.messageCount ? ` desde ${stats.messageCount} mensajes` : ""}${who ? ` (${who})` : ""}` };
 }
 
 /** Report the optional layer-2 media backends (transcription/vision). */

@@ -59,6 +59,13 @@ chat está etiquetado como especial— el consejo del **playbook** (NotebookLM) 
 citas. Activa "escribiendo…" mientras procesa. Pásale `situation` (qué quieres
 lograr) para habilitar el recall y el playbook.
 
+La `persona` es la de la cuenta que sirve este Wacon (en un despliegue
+multi-tenant, la de ese tenant): respeta su `tone` e `instructions` igual que las
+reglas del cuerpo. Mira `personaStatus` antes de redactar: si `canSendNow` es
+`false`, no envíes (`blockedReason` dice por qué: fuera de horario, ritmo,
+persona rechazada); si `status` es `refused`, no improvises una voz y avisa al
+usuario. `personaStatus.limits.maxMessageChars` es la longitud máxima por mensaje.
+
 Si prefieres granular, el orden y su razón:
 1. **`get_contact_profile`** — perfil (dim 2) + hechos (dim 1) + tags + persona
    global. Las reglas de la persona ("nunca reveles que eres IA", "no tomes

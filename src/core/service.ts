@@ -1,13 +1,13 @@
 import type { Store, MessageRow } from "./store.js";
 import type { WhatsAppConnection, ConnectionState } from "./connection.js";
 import { loadConfig } from "./config.js";
-import { checkSend } from "./guardrails.js";
+import { checkSend, effectiveLimits, type EffectiveLimits, type SendCheck } from "./guardrails.js";
 import { WatchRegistry, MAX_WATCH_MINUTES, type WatchRule, type WatchSession, type WatchEvent } from "./watch.js";
 import { suggestWatchWindow, type WatchWindowSuggestion } from "./activity.js";
 import { analyzeStyle, analyzeDynamics, describeStyle, isAuthoredText, type StyleStats } from "../memory/analyzer.js";
 import { recall, type RecallResult } from "../memory/recall.js";
 import { readProfile, writeProfileStats, appendObservation, type ProfileSection, type ContactProfile } from "../memory/profiles.js";
-import { readPersona, writePersonaStats } from "../memory/persona.js";
+import { resolvePersona, writePersonaStats, type PersonaDoc } from "../memory/persona.js";
 import { normalizeCategory, factGaps, renderFacts, type FactCategory } from "../memory/facts.js";
 import { consultPlaybook, type PlaybookResult } from "../knowledge/notebook.js";
 import { readFileSync } from "node:fs";
@@ -111,6 +111,22 @@ export interface SendResult {
   reason?: string;
 }
 
+/**
+ * The persona of the tenant this process serves, as agents see it: what to
+ * apply, the limits in force and whether a send would be accepted right now.
+ * Never another tenant's: a persona.md bound to a different tenant comes back
+ * as status "refused" with persona null.
+ */
+export interface PersonaView {
+  tenant: string | null;
+  status: "ok" | "missing" | "refused";
+  warning: string | null;
+  persona: PersonaDoc | null;
+  limits: EffectiveLimits;
+  canSendNow: boolean;
+  blockedReason: string | null;
+}
+
 /** Accepts a full JID or a bare phone number and normalizes to a JID. */
 export function normalizeJid(input: string): string {
   const trimmed = input.trim();
@@ -137,6 +153,33 @@ export class WaconService {
     this.connection.on("message", (msg) => this.watch.ingest(msg, this.connection.selfJid));
     this.scheduler = new ProactiveScheduler(store, this.watch, loadConfig().proactivePollSeconds);
     this.analysis = new AnalysisRunner(store);
+  }
+
+  /**
+   * The one gate for anything that goes out as the user: config.json plus the
+   * limits of this tenant's persona (read fresh, so edits apply at once).
+   */
+  private guard(chatJid: string, text?: string, config = loadConfig()): SendCheck {
+    return checkSend(config, this.store, chatJid, { persona: resolvePersona(), text });
+  }
+
+  /** See PersonaView. `chat` makes canSendNow account for that chat's allow/block lists. */
+  personaView(chat?: string): PersonaView {
+    const config = loadConfig();
+    const resolution = resolvePersona();
+    // Without a chat, the per-chat allow/block lists cannot be judged: leave them out.
+    const check = chat
+      ? checkSend(config, this.store, this.resolveChatJid(chat), { persona: resolution })
+      : checkSend({ ...config, allowedChats: [], blockedChats: [] }, this.store, "", { persona: resolution });
+    return {
+      tenant: resolution.activeTenant,
+      status: resolution.status,
+      warning: resolution.reason ?? null,
+      persona: resolution.persona,
+      limits: effectiveLimits(config, resolution.persona),
+      canSendNow: check.allowed,
+      blockedReason: check.allowed ? null : (check.reason ?? null),
+    };
   }
 
   status(): StatusInfo {
@@ -300,7 +343,7 @@ export class WaconService {
    */
   async react(chatJidOrPhone: string, messageId: string, emoji: string, clientName: string): Promise<SendResult> {
     const chatJid = normalizeJid(chatJidOrPhone);
-    const check = checkSend(loadConfig(), this.store, chatJid);
+    const check = this.guard(chatJid);
     if (!check.allowed) return { sent: false, dryRun: check.dryRun, messageId: null, reason: check.reason };
     const target = this.store.messagesByIds([messageId], [chatJid])[0];
     if (!target) return { sent: false, dryRun: check.dryRun, messageId: null, reason: "no encuentro ese mensaje" };
@@ -432,8 +475,7 @@ export class WaconService {
 
   async send(chatJidOrPhone: string, text: string, clientName: string, typingMs = 0, replyTo?: string): Promise<SendResult> {
     const chatJid = normalizeJid(chatJidOrPhone);
-    const config = loadConfig();
-    const check = checkSend(config, this.store, chatJid);
+    const check = this.guard(chatJid, text);
     if (!check.allowed) {
       return { sent: false, dryRun: check.dryRun, messageId: null, reason: check.reason };
     }
@@ -640,7 +682,8 @@ export class WaconService {
    */
   getProfile(jidOrPhone: string): {
     profile: ContactProfile | null;
-    persona: ReturnType<typeof readPersona>;
+    persona: PersonaDoc | null;
+    personaStatus: Omit<PersonaView, "persona">;
     facts: FactRow[];
     factGaps: { category: string; prompt: string }[];
     tags: string[];
@@ -656,7 +699,8 @@ export class WaconService {
       }
     }
     const facts = this.store.listFacts(jid);
-    return { profile, persona: readPersona(), facts, factGaps: factGaps(facts), tags: this.store.chatTags(jid) };
+    const { persona, ...personaStatus } = this.personaView(jid);
+    return { profile, persona, personaStatus, facts, factGaps: factGaps(facts), tags: this.store.chatTags(jid) };
   }
 
   // ── contact facts (dimension 1) ──────────────────────────
@@ -724,7 +768,9 @@ export class WaconService {
     now: ReturnType<WaconService["now"]>;
     chat: string;
     displayName: string | null;
-    persona: ReturnType<typeof readPersona>;
+    persona: PersonaDoc | null;
+    /** This tenant's persona state and limits; canSendNow=false means do not send now. */
+    personaStatus: Omit<PersonaView, "persona">;
     facts: FactRow[];
     factGaps: { category: string; prompt: string }[];
     profile: ContactProfile | null;
@@ -760,6 +806,7 @@ export class WaconService {
         chat: jid,
         displayName: this.store.resolveDisplayName(jid),
         persona: base.persona,
+        personaStatus: base.personaStatus,
         facts: base.facts,
         factGaps: base.factGaps,
         profile: base.profile,
@@ -804,8 +851,8 @@ export class WaconService {
     return { stats, summary: describeStyle(stats) };
   }
 
-  getPersona() {
-    return readPersona();
+  getPersona(): PersonaView {
+    return this.personaView();
   }
 
   /**
@@ -1019,7 +1066,7 @@ export class WaconService {
     const chatJid = normalizeJid(chatJidOrPhone);
     const clientName = opts.clientName ?? "mcp";
     const config = loadConfig();
-    const check = checkSend(config, this.store, chatJid);
+    const check = this.guard(chatJid, opts.caption, config);
     if (!check.allowed) return { sent: false, dryRun: check.dryRun, messageId: null, reason: check.reason };
 
     let media;
@@ -1090,7 +1137,7 @@ export class WaconService {
     const chatJid = normalizeJid(chatJidOrPhone);
     const clientName = opts.clientName ?? "mcp";
     const config = loadConfig();
-    const check = checkSend(config, this.store, chatJid);
+    const check = this.guard(chatJid, text.trim(), config);
     if (!check.allowed) return { sent: false, dryRun: check.dryRun, messageId: null, reason: check.reason };
 
     const spoken = text.trim();
@@ -1175,7 +1222,7 @@ export class WaconService {
   async sendSticker(chatJidOrPhone: string, stickerId: string, clientName = "mcp"): Promise<SendResult | Guided> {
     const chatJid = normalizeJid(chatJidOrPhone);
     const config = loadConfig();
-    const check = checkSend(config, this.store, chatJid);
+    const check = this.guard(chatJid, undefined, config);
     if (!check.allowed) return { sent: false, dryRun: check.dryRun, messageId: null, reason: check.reason };
 
     const sticker = this.store.getSticker(stickerId);

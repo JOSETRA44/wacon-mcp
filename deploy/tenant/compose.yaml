@@ -18,6 +18,10 @@ services:
       # Solo loopback por defecto: el daemon exige token en /rpc y /mcp, pero
       # no tiene TLS. Para exponerlo fuera, ponlo detrás de un proxy con TLS.
       - "${WACON_BIND_ADDR:-127.0.0.1}:${WACON_TENANT_PORT:?falta WACON_TENANT_PORT}:8317"
+    environment:
+      # Identidad del tenant dentro del proceso: una persona.md con `tenant:`
+      # solo se aplica si coincide, y `wacon persona --import` la vincula.
+      WACON_TENANT: ${WACON_TENANT}
     volumes:
       - data:/data
     read_only: true

@@ -13,8 +13,12 @@ usage() {
   cat <<'EOF'
 Uso: wacon-tenant <orden> [argumentos]
 
-  create <id> [--port N] [--no-start]  Registra un tenant nuevo y lo arranca
+  create <id> [--port N] [--no-start] [--persona F]
+                                       Registra un tenant nuevo y lo arranca;
+                                       con --persona le instala esa persona
   start <id>                           Arranca (o recrea) el contenedor
+  persona <id> [archivo]               Instala la persona del tenant (tono,
+                                       instrucciones, límites) o muestra la actual
   stop <id>                            Lo detiene; conserva datos y sesión
   restart <id>                         Lo reinicia
   status [<id>]                        Estado de todos, o detalle de uno
@@ -75,18 +79,78 @@ next_free_port() {
   echo "$port"
 }
 
+# ── persona del tenant ──────────────────────────────────────
+# La copia del registro (tenants/<id>/persona.md) es la fuente para
+# reinstalarla; la que usa el daemon vive en el volumen del tenant. Solo se
+# envía al contenedor de ese tenant, y el `wacon` de dentro la valida y la
+# vincula a su WACON_TENANT: una persona de otro tenant se rechaza.
+persona_file() { echo "$TENANTS_DIR/$1/persona.md"; }
+pending_file() { echo "$TENANTS_DIR/$1/persona.pending"; }
+
+# Valor de `tenant:` en la cabecera YAML del archivo (vacío si no lo declara).
+declared_tenant() {
+  awk '{ sub(/\r$/, "") }
+    NR == 1 { if ($0 != "---") exit; next }
+    $0 == "---" { exit }
+    /^tenant:/ { sub(/^tenant:[ \t]*/, ""); sub(/[ \t]+#.*$/, ""); gsub(/["'"'"' \t]/, ""); print; exit }' "$1"
+}
+
+# Comprobación previa en el host, antes de tocar nada: el archivo se lee y no
+# declara ser de otro tenant. La validación completa la hace el contenedor.
+check_persona_file() {
+  local id="$1" file="$2" declared
+  [[ -f "$file" && -r "$file" ]] || die "no puedo leer el archivo de persona: '$file'"
+  declared="$(declared_tenant "$file")"
+  [[ -z "$declared" || "$declared" == "$id" ]] || die "la persona '$file' declara 'tenant: $declared' y no es del tenant '$id'; no se instala"
+}
+
+push_persona() {
+  local id="$1" file="$2"
+  docker exec -i "wacon-$id" wacon persona --import - <"$file" \
+    || die "el contenedor de '$id' rechazó la persona (motivo arriba); no se instaló nada"
+  rm -f -- "$(pending_file "$id")"
+  echo "persona instalada en el tenant '$id'"
+}
+
+save_persona_copy() {
+  local id="$1" file="$2" dest
+  dest="$(persona_file "$id")"
+  umask 077
+  [[ "$file" -ef "$dest" ]] || cp -- "$file" "$dest"
+}
+
+cmd_persona() {
+  require_tenant "$1"
+  local id="$1" file="${2:-}"
+  if [[ -z "$file" ]]; then
+    docker exec "wacon-$id" wacon persona
+    return
+  fi
+  check_persona_file "$id" "$file"
+  if [[ "$(container_health "$id")" == running* ]]; then
+    push_persona "$id" "$file"
+    save_persona_copy "$id" "$file"
+  else
+    save_persona_copy "$id" "$file"
+    : >"$(pending_file "$id")"
+    echo "el tenant '$id' no está en marcha: la persona se instalará al arrancarlo (wacon-tenant start $id)"
+  fi
+}
+
 cmd_create() {
-  local id="${1:-}" port="" start=1
+  local id="${1:-}" port="" start=1 persona=""
   check_id "$id"
   shift
   while (($#)); do
     case "$1" in
       --port) port="${2:-}"; shift 2 ;;
       --no-start) start=0; shift ;;
+      --persona) persona="${2:-}"; [[ -n "$persona" ]] || die "--persona necesita un archivo"; shift 2 ;;
       *) die "opción desconocida: $1" ;;
     esac
   done
   [[ -e "$(tenant_dir "$id")" ]] && die "el tenant '$id' ya existe"
+  [[ -n "$persona" ]] && check_persona_file "$id" "$persona"
   if [[ -n "$port" ]]; then
     [[ "$port" =~ ^[0-9]+$ ]] && ((port >= 1 && port <= 65535)) || die "puerto inválido: $port"
     grep -qx "$port" <<<"$(used_ports)" && die "el puerto $port ya lo usa otro tenant"
@@ -110,13 +174,24 @@ WACON_LOG_SIZE=${WACON_LOG_SIZE:-10m}
 WACON_HEALTH_INTERVAL=${WACON_HEALTH_INTERVAL:-30s}
 EOF
   echo "tenant '$id' registrado en el puerto $port ($(env_file "$id"))"
+  if [[ -n "$persona" ]]; then
+    # Se instala en cuanto el contenedor arranca (ahora, o en el primer start).
+    save_persona_copy "$id" "$persona"
+    : >"$(pending_file "$id")"
+  fi
   if ((start)); then
     cmd_start "$id"
     echo "siguiente paso: wacon-tenant wait $id && wacon-tenant login $id"
   fi
 }
 
-cmd_start() { require_tenant "$1"; compose "$1" up -d; }
+cmd_start() {
+  require_tenant "$1"
+  compose "$1" up -d
+  if [[ -f "$(pending_file "$1")" ]]; then
+    push_persona "$1" "$(persona_file "$1")"
+  fi
+}
 cmd_stop() { require_tenant "$1"; compose "$1" stop; }
 cmd_restart() { require_tenant "$1"; compose "$1" restart; }
 cmd_logs() { require_tenant "$1"; compose "$1" logs -f --tail 200; }
@@ -192,6 +267,7 @@ main() {
     create) cmd_create "$@" ;;
     start | stop | restart | logs | login | token) [[ -n "${1:-}" ]] || die "falta el id del tenant"; "cmd_$cmd" "$1" ;;
     wait) [[ -n "${1:-}" ]] || die "falta el id del tenant"; cmd_wait "$@" ;;
+    persona) [[ -n "${1:-}" ]] || die "falta el id del tenant"; cmd_persona "$1" "${2:-}" ;;
     status) cmd_status "${1:-}" ;;
     delete) [[ -n "${1:-}" ]] || die "falta el id del tenant"; cmd_delete "$@" ;;
     list) cmd_list ;;
