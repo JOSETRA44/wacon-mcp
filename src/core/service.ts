@@ -431,7 +431,7 @@ export class WaconService {
     };
   }
 
-  /** Hybrid memory retrieval: keyword (BM25) + semantic (hashed vectors) + recency, RRF-fused, plus matching episode summaries. */
+  /** Hybrid memory retrieval: keyword (BM25) + semantic (hashed vectors), RRF-fused (weights in recall.ts), plus matching episode summaries. */
   recall(query: string, chatJid?: string, limit = 12): RecallResult {
     return recall(this.store, query, { chatJid: chatJid ? this.resolveChatJid(chatJid) : undefined, limit });
   }

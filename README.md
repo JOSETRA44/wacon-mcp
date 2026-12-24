@@ -231,7 +231,7 @@ Wacon combina tres fuentes de contexto:
 | **Perfil por contacto** | Estadísticas de estilo y notas sobre la relación. |
 | **Hechos e historial** | Datos estructurados, mensajes recuperados y resúmenes de episodios. |
 
-La recuperación local combina búsqueda de texto, similitud por n-gramas y recencia. No necesita un servicio externo de embeddings. El análisis inicial usa reglas y estadísticas; un agente puede enriquecer o corregir sus resultados.
+La recuperación local combina búsqueda de texto (BM25) y similitud por n-gramas; los pesos de la mezcla se eligieron midiendo contra un banco con verdad conocida ([docs/EXPERIMENTO-RAG.md](docs/EXPERIMENTO-RAG.md)). No necesita un servicio externo de embeddings. El análisis inicial usa reglas y estadísticas; un agente puede enriquecer o corregir sus resultados.
 
 La herramienta MCP `prepare_reply` reúne el perfil, los hechos y el contexto relevante para preparar una respuesta.
 

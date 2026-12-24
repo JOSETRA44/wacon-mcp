@@ -248,7 +248,7 @@ export function buildMcpServer(api: WaconApi, clientLabel = "mcp", opts: { tools
     {
       title: "Hybrid memory recall (RAG)",
       description:
-        "The strongest retrieval tool: hybrid search over the whole history combining keyword match (BM25), semantic similarity (robust to typos/slang, e.g. 'q onda' matches 'que onda'), and recency — plus any agent-written episode summaries that match. Use this before replying to recover shared context: past plans, commitments, running topics, how something was left. Prefer this over search_messages unless you need exact keyword matching.",
+        "The strongest retrieval tool: hybrid search over the whole history combining keyword match (BM25, any term) and semantic similarity (robust to typos/slang, e.g. 'q onda' matches 'que onda') — plus any agent-written episode summaries that match. Use this before replying to recover shared context: past plans, commitments, running topics, how something was left. Prefer this over search_messages unless you need exact keyword matching.",
       inputSchema: {
         query: z.string().min(2).describe("What you want to remember, in natural language (Spanish or English)"),
         chat: z.string().optional().describe("Restrict to this chat JID or phone (recommended when drafting a reply)"),

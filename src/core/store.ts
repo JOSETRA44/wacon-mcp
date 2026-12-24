@@ -758,14 +758,22 @@ export class Store {
       .all(chatJid, limit) as MessageRow[];
   }
 
-  searchMessages(query: string, opts: { chatJid?: string; limit?: number } = {}): (MessageRow & { snippet: string })[] {
+  /**
+   * Full-text search. Defaults (every term must match, newest first) are what
+   * the search tools expect; `recall()` may ask for any-term matching or BM25
+   * order when its tuning says so.
+   */
+  searchMessages(
+    query: string,
+    opts: { chatJid?: string; limit?: number; match?: "all" | "any"; order?: "recent" | "bm25" } = {}
+  ): (MessageRow & { snippet: string })[] {
     const limit = opts.limit ?? 20;
     // FTS5 special characters break MATCH; quote each term.
     const ftsQuery = query
       .split(/\s+/)
       .filter(Boolean)
       .map((t) => `"${t.replace(/"/g, "")}"`)
-      .join(" ");
+      .join(opts.match === "any" ? " OR " : " ");
     if (!ftsQuery) return [];
     const chatFilter = opts.chatJid ? "AND m.chat_jid = @chatJid" : "";
     return this.db
@@ -774,7 +782,7 @@ export class Store {
                 snippet(messages_fts, 0, '>>', '<<', '…', 12) AS snippet
          FROM messages_fts f JOIN messages m ON m.rowid = f.rowid
          WHERE messages_fts MATCH @query ${chatFilter}
-         ORDER BY m.timestamp DESC LIMIT @limit`
+         ORDER BY ${opts.order === "bm25" ? "bm25(messages_fts), m.timestamp DESC" : "m.timestamp DESC"} LIMIT @limit`
       )
       .all({ query: ftsQuery, chatJid: opts.chatJid, limit }) as (MessageRow & { snippet: string })[];
   }
