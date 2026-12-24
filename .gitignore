@@ -4,3 +4,4 @@ dist/
 *.tgz
 .release-check/
 tenants/
+experiments/rust-recall/crate/target/

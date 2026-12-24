@@ -1,0 +1,20 @@
+[package]
+name = "wacon-recall-kernel"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Experimento (docs/EXPERIMENTO-RUST.md): núcleo semántico de recall() en Rust. NO forma parte del paquete npm."
+
+# Sin dependencias a propósito: el addon N-API se enlaza con símbolos de Node
+# declarados a mano y el WASM usa exports crudos (sin wasm-bindgen).
+[dependencies]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
