@@ -1,0 +1,68 @@
+# Borrador NO activo (vive fuera de .github/workflows a propósito; nunca se ha
+# ejecutado). Es lo que haría falta para la condición 6 de
+# docs/EXPERIMENTO-RUST.md si alguna variante Rust pasara los criterios 1–5:
+# construir los artefactos en CI y repetir el banco en Linux y Windows.
+# Para activarlo: copiarlo a .github/workflows/ y hacer push a una rama.
+name: rust-recall-experiment
+
+on:
+  workflow_dispatch:
+
+jobs:
+  # RW: un solo artefacto .wasm, el mismo para todas las plataformas.
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add wasm32-unknown-unknown
+      - working-directory: experiments/rust-recall/crate
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+        run: cargo build --release --target wasm32-unknown-unknown
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-wasm
+          path: experiments/rust-recall/crate/target/wasm32-unknown-unknown/release/wacon_recall_kernel.wasm
+
+  # RN: un artefacto por plataforma. Esta matriz es la mínima; un paquete real
+  # necesitaría además linux-arm64, linuxmusl-x64/arm64 y win32-arm64 (sharp
+  # publica 13 paquetes de plataforma para su addon).
+  # En Windows el addon con símbolos N-API declarados a mano no enlaza sin una
+  # biblioteca de importación de node.exe (node.lib); habría que generarla o
+  # pasar a napi-rs. Coste no resuelto en el prototipo.
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - working-directory: experiments/rust-recall/crate
+        run: cargo build --release
+
+  bench:
+    needs: wasm
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      WACON_SKIP_POSTINSTALL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel-wasm
+          path: kernel
+      # Solo RW (sin RUST_NODE, el banco omite las variantes nativas).
+      - shell: bash
+        run: |
+          RUST_BENCH=1 SIZES=10000 RUNS=3 RUST_BENCH_DIR="$RUNNER_TEMP/rx" \
+          RUST_WASM="$PWD/kernel/wacon_recall_kernel.wasm" \
+          npx vitest run experiments/rust-recall/bench/compare.test.ts
