@@ -1,6 +1,7 @@
 import { Database } from "./sqlite.js";
 import { DB_PATH, ensureDirs } from "./paths.js";
 import { vectorize, toBlob } from "../memory/vectorizer.js";
+import { VectorIndex, scanTopK, type SemanticHit } from "../memory/vector-index.js";
 import { VISIBLE_MESSAGE_SQL } from "./message-types.js";
 
 export interface ChatRow {
@@ -389,12 +390,46 @@ CREATE TABLE IF NOT EXISTS presence (
 const CONVERSATIONAL_ONLY = `AND {col} NOT LIKE '%@newsletter' AND {col} NOT LIKE '%@bot' AND {col} NOT LIKE '%@broadcast'`;
 const conversational = (col: string) => CONVERSATIONAL_ONLY.replaceAll("{col}", col);
 
+/**
+ * `WACON_VECTOR_INDEX=0` (or `off`/`false`/`no`) turns the in-memory vector
+ * index off: recall() then reads the vectors from SQLite on every query, as
+ * before 2026-12-25.
+ */
+export function vectorIndexEnabledByEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = env.WACON_VECTOR_INDEX?.trim().toLowerCase();
+  return !(v === "0" || v === "off" || v === "false" || v === "no");
+}
+
+export interface StoreOptions {
+  /** In-memory vector index for recall(); defaults to `WACON_VECTOR_INDEX` (on unless set to 0/off). */
+  vectorIndex?: boolean;
+}
+
 export class Store {
   readonly db: Database;
+  readonly vectorIndexEnabled: boolean;
+  private vectorIndex: VectorIndex | null = null;
+  private vectorIndexVersion = -1;
+  private vectorIndexHooked = false;
+  private vectorIndexLoads = 0;
+  /** The index took trigger changes that may still be rolled back. */
+  private vectorIndexUnsettled = false;
 
-  constructor(dbPath: string = DB_PATH) {
+  constructor(dbPath: string = DB_PATH, options: StoreOptions = {}) {
     ensureDirs();
     this.db = new Database(dbPath);
+    this.vectorIndexEnabled = options.vectorIndex ?? vectorIndexEnabledByEnv();
+    // A failed statement or a rolled-back transaction may have reached the
+    // index through the triggers (see currentVectorIndex) without reaching
+    // the disk. If the index took changes since the last point where they
+    // were surely on disk, drop it: the next query reloads it from SQLite.
+    // Failures that cannot have touched it (a bad FTS query) leave it be.
+    this.db.onFailure(() => {
+      if (this.vectorIndexUnsettled) this.vectorIndex = null;
+    });
+    this.db.onCommit(() => {
+      if (!this.db.inTransaction) this.vectorIndexUnsettled = false;
+    });
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("synchronous = NORMAL");
     this.db.exec(SCHEMA);
@@ -411,6 +446,7 @@ export class Store {
   }
 
   close(): void {
+    this.vectorIndex = null;
     this.db.close();
   }
 
@@ -886,6 +922,86 @@ export class Store {
     });
     tx(missing);
     return missing.length;
+  }
+
+  /**
+   * Semantic stage of recall(): up to `k` messages (of one chat, or all) whose
+   * vector has cosine > `minSim` with `query`, ordered (sim desc, rowid asc).
+   *
+   * Served from an in-memory index of message_vectors, built on the first
+   * call (never for processes that do not recall) and kept exact afterwards:
+   * - writes through this connection, from Store methods or raw SQL on
+   *   `store.db`, reach it through TEMP triggers that call back into JS;
+   * - a failed statement or a rollback drops it (see the constructor);
+   * - writes from any other connection or process bump SQLite's
+   *   `PRAGMA data_version`, checked on every call: the index is reloaded.
+   * With the index off (`WACON_VECTOR_INDEX=0`) it scans SQLite as before.
+   */
+  semanticCandidates(query: Float32Array, chatJid: string | undefined, k: number, minSim: number): SemanticHit[] {
+    if (!this.vectorIndexEnabled) return scanTopK(this.vectorCandidates(chatJid), query, k, minSim);
+    // Outside a transaction every earlier write is committed or has failed
+    // (and dropped the index), so what the index holds is settled.
+    if (!this.db.inTransaction) this.vectorIndexUnsettled = false;
+    return this.currentVectorIndex().topK(query, chatJid, k, minSim);
+  }
+
+  /** What the vector index holds right now (for the bench, doctor-style output and tests). */
+  vectorIndexStats(): { enabled: boolean; loaded: boolean; rows: number; bytes: number; loads: number } {
+    const ix = this.vectorIndex;
+    return { enabled: this.vectorIndexEnabled, loaded: ix !== null, rows: ix?.size ?? 0, bytes: ix?.bytes ?? 0, loads: this.vectorIndexLoads };
+  }
+
+  private currentVectorIndex(): VectorIndex {
+    // Read before loading: a commit from elsewhere during the load can only
+    // cause one extra reload, never a stale index.
+    const version = Number(this.db.pragma("data_version", { simple: true }));
+    if (this.vectorIndex && version === this.vectorIndexVersion) return this.vectorIndex;
+    this.vectorIndex = null;
+    if (!this.vectorIndexHooked) {
+      this.db.function("wacon_vec_put", (rowid, chatJid, vec) => {
+        if (!this.vectorIndex) return null;
+        this.vectorIndexUnsettled = true;
+        if (vec instanceof Uint8Array) this.vectorIndex.upsert(Number(rowid), String(chatJid), vec);
+        else this.vectorIndex.remove(Number(rowid));
+        return null;
+      });
+      this.db.function("wacon_vec_del", (rowid) => {
+        if (!this.vectorIndex) return null;
+        this.vectorIndexUnsettled = true;
+        this.vectorIndex.remove(Number(rowid));
+        return null;
+      });
+      // TEMP triggers live only on this connection and are never written to
+      // the database file. INSERT OR REPLACE fires the insert trigger alone
+      // (recursive_triggers is off), and upsert() overwrites the old row.
+      this.db.exec(`
+        CREATE TEMP TRIGGER IF NOT EXISTS wacon_vec_ai AFTER INSERT ON main.message_vectors BEGIN
+          SELECT wacon_vec_put(new.rowid, new.chat_jid, new.vec);
+        END;
+        CREATE TEMP TRIGGER IF NOT EXISTS wacon_vec_au AFTER UPDATE ON main.message_vectors BEGIN
+          SELECT wacon_vec_del(old.rowid);
+          SELECT wacon_vec_put(new.rowid, new.chat_jid, new.vec);
+        END;
+        CREATE TEMP TRIGGER IF NOT EXISTS wacon_vec_ad AFTER DELETE ON main.message_vectors BEGIN
+          SELECT wacon_vec_del(old.rowid);
+        END;
+      `);
+      this.vectorIndexHooked = true;
+    }
+    const count = (this.db.prepare(`SELECT COUNT(*) AS n FROM message_vectors`).get() as { n: number }).n;
+    // Headroom so the next live messages do not copy the whole matrix at once.
+    const ix = new VectorIndex(count + Math.max(1024, count >> 4));
+    for (const r of this.db.prepare(`SELECT rowid, chat_jid, vec FROM message_vectors`).iterate() as Iterable<{
+      rowid: number;
+      chat_jid: string;
+      vec: Buffer;
+    }>) {
+      ix.upsert(r.rowid, r.chat_jid, r.vec);
+    }
+    this.vectorIndex = ix;
+    this.vectorIndexVersion = version;
+    this.vectorIndexLoads++;
+    return ix;
   }
 
   vectorCandidates(chatJid?: string): { rowid: number; timestamp: number; vec: Buffer }[] {

@@ -91,17 +91,11 @@ export function recall(
   const keywordRank = new Map<string, number>();
   ftsRows.forEach((m, i) => keywordRank.set(`${m.chat_jid}|${m.id}`, i));
 
-  // 2) semantic candidates (brute-force cosine over stored vectors). Measured
-  //    2026-12-24 on a 1.5-CPU VM: the whole recall() over ~23k messages takes
-  //    p50 ~72 ms, p95 ~160 ms (docs/EXPERIMENTO-RAG.md).
-  const vecRows = store.vectorCandidates(opts.chatJid);
-  const scored: { key: string; rowid: number; sim: number; ts: number }[] = [];
-  for (const row of vecRows) {
-    const sim = cosine(queryVec, fromBlob(row.vec));
-    if (sim > t.semanticMinSim) scored.push({ key: "", rowid: row.rowid, sim, ts: row.timestamp });
-  }
-  scored.sort((a, b) => b.sim - a.sim);
-  const topSemantic = scored.slice(0, 150);
+  // 2) semantic candidates: cosine over the stored hashed-feature vectors,
+  //    served from the store's in-memory index (docs/INDICE-VECTORES.md).
+  //    Measured 2026-12-25 on a 1.5-CPU VM, whole recall() p95: 85 -> 13 ms
+  //    at 10k messages, 714 -> 99 ms at 100k; same top-150 as the SQLite scan.
+  const topSemantic = store.semanticCandidates(queryVec, opts.chatJid, 150, t.semanticMinSim);
   const semanticMsgs = store.messagesByRowids(topSemantic.map((s) => s.rowid));
   const semanticRank = new Map<string, number>();
   const rowidToKey = new Map<number, string>();

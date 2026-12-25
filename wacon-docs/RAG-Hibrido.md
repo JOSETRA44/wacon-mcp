@@ -23,11 +23,20 @@ Por qué funciona para chat informal en español:
 - Normalización NFD + strip de acentos ⇒ "qué"="que" con coseno 1.0.
 - Las palabras (peso doble) conservan la señal temática.
 
-Costo medido (2026-12-24, VM de 1,5 CPU): `recall()` completo sobre ~23k mensajes tarda p50 ≈ 72 ms y p95 ≈ 160 ms, igual con la mezcla vieja que con la nueva; el «pocos ms» que se estimaba antes no se cumple a esa escala. Indexación incremental en `insertMessage` + `backfillVectors()` idempotente al arrancar el daemon.
+Los vectores se guardan en `message_vectors`: se indexan uno a uno en `insertMessage`, y `backfillVectors()` (idempotente) completa los que falten al arrancar el daemon. Desde el 2026-12-25, `recall()` no relee esos vectores de SQLite en cada consulta. Los sirve un **índice en memoria por base** (`memory/vector-index.ts`, `Store.semanticCandidates`), con carga perezosa y sincronizado por triggers TEMP y `PRAGMA data_version`. Da los mismos resultados bit a bit. Se apaga con `WACON_VECTOR_INDEX=0`. Ver `docs/INDICE-VECTORES.md`.
+
+Costo medido (2026-12-25, VM de 1,5 CPU, `recall()` completo):
+
+| Mensajes | p95 antes | p95 después |
+|---|---|---|
+| 10k | 85 ms | 13 ms |
+| 100k | 714 ms | 99 ms |
+
+El índice ocupa unos 1 036 B por vector (+142 MB de RSS a 100k, menos que los +410 MB que retenía el recorrido anterior).
 
 ## Límites conocidos y camino de evolución
 
 - No captura sinonimia profunda ("coche"≠"auto" salvo contexto compartido). Si algún día duele: la interfaz `Store.vectorCandidates` permite enchufar sqlite-vec + un modelo de embeddings real sin tocar los tools.
-- Escala: hasta ~200k mensajes el brute-force es aceptable; después, índice ANN.
+- Escala: el top-k sigue siendo exacto (recorre todo el índice en memoria). A 100k da ~100 ms de p95; mucho más allá haría falta un índice ANN o el núcleo WASM de `docs/EXPERIMENTO-RUST.md`.
 
 Relacionado: [[Sistema-de-Memoria]], [[Episodios]]

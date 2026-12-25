@@ -188,6 +188,7 @@ export class Statement {
   constructor(
     private readonly stmt: NodeSqlite.StatementSync,
     readonly source: string,
+    private readonly onError?: () => void,
   ) {
     this.params = scanParams(source);
   }
@@ -222,6 +223,7 @@ export class Statement {
       const r = named ? this.stmt.run(named, ...positional) : this.stmt.run(...positional);
       return { changes: Number(r.changes), lastInsertRowid: r.lastInsertRowid };
     } catch (err) {
+      this.onError?.();
       throw translate(err);
     }
   }
@@ -231,6 +233,7 @@ export class Statement {
       const [named, positional] = this.bind(args);
       return fixRow(named ? this.stmt.get(named, ...positional) : this.stmt.get(...positional));
     } catch (err) {
+      this.onError?.();
       throw translate(err);
     }
   }
@@ -242,6 +245,7 @@ export class Statement {
       for (const row of rows) fixRow(row);
       return rows;
     } catch (err) {
+      this.onError?.();
       throw translate(err);
     }
   }
@@ -252,6 +256,7 @@ export class Statement {
       const [named, positional] = this.bind(args);
       it = named ? this.stmt.iterate(named, ...positional) : this.stmt.iterate(...positional);
     } catch (err) {
+      this.onError?.();
       throw translate(err);
     }
     while (true) {
@@ -259,6 +264,7 @@ export class Statement {
       try {
         step = it.next();
       } catch (err) {
+        this.onError?.();
         throw translate(err);
       }
       if (step.done) return;
@@ -271,6 +277,11 @@ const SAVEPOINT = `"_wacon_tx"`;
 
 export class Database {
   private readonly raw: NodeSqlite.DatabaseSync;
+  private readonly failureListeners = new Set<() => void>();
+  private readonly commitListeners = new Set<() => void>();
+  private readonly notifyFailure = (): void => {
+    for (const fn of this.failureListeners) fn();
+  };
 
   constructor(readonly name: string) {
     const { DatabaseSync } = loadSqlite();
@@ -294,7 +305,7 @@ export class Database {
 
   prepare(sql: string): Statement {
     try {
-      return new Statement(this.raw.prepare(sql), sql);
+      return new Statement(this.raw.prepare(sql), sql, this.notifyFailure);
     } catch (err) {
       throw translate(err);
     }
@@ -304,9 +315,36 @@ export class Database {
     try {
       this.raw.exec(sql);
     } catch (err) {
+      this.notifyFailure();
       throw translate(err);
     }
     return this;
+  }
+
+  /**
+   * Call `fn` whenever a statement, an exec or a transaction on this
+   * connection fails (a failed transaction has rolled back by then). Whoever
+   * mirrors writes outside SQLite (the store's vector index) uses it to drop
+   * what a rolled-back write may have left behind. Returns the unsubscriber.
+   */
+  onFailure(fn: () => void): () => void {
+    this.failureListeners.add(fn);
+    return () => this.failureListeners.delete(fn);
+  }
+
+  /** Call `fn` after each successful outermost COMMIT of `transaction()`. Returns the unsubscriber. */
+  onCommit(fn: () => void): () => void {
+    this.commitListeners.add(fn);
+    return () => this.commitListeners.delete(fn);
+  }
+
+  /** Register a SQL function on this connection (node:sqlite's `function()`; usable from triggers). */
+  function(name: string, fn: (...args: NodeSqlite.SQLOutputValue[]) => NodeSqlite.SQLInputValue | undefined): void {
+    try {
+      this.raw.function(name, { deterministic: false, directOnly: false }, fn as never);
+    } catch (err) {
+      throw translate(err);
+    }
   }
 
   /** `pragma("journal_mode = WAL")`, or `pragma("user_version", { simple: true })` for the bare value. */
@@ -334,8 +372,10 @@ export class Database {
           throw new TypeError("Transaction function cannot return a promise");
         }
         db.exec(nested ? `RELEASE ${SAVEPOINT}` : "COMMIT");
+        if (!nested) for (const fn of db.commitListeners) fn();
         return result;
       } catch (err) {
+        db.notifyFailure();
         if (db.raw.isTransaction) {
           if (nested) {
             db.raw.exec(`ROLLBACK TO ${SAVEPOINT}`);
