@@ -133,7 +133,7 @@ Cosas a tener en cuenta al crecer:
 | Variable | Por defecto | Qué limita |
 | --- | --- | --- |
 | `WACON_CPUS` | `0.5` | Medio núcleo de CPU como máximo. |
-| `WACON_MEMORY` | `512m` | Memoria (sin swap extra). Si se pasa, el kernel mata el proceso y Docker lo reinicia. |
+| `WACON_MEMORY` | `512m` | Memoria (sin swap extra). Si se pasa, el kernel mata el proceso y Docker lo reinicia. El índice de vectores de `recall()` ocupa ~1 KiB por mensaje con texto (+142 MB de RSS con 100 000 mensajes, menos de lo que retenía la búsqueda sin índice; ver [INDICE-VECTORES.md](INDICE-VECTORES.md)). `WACON_VECTOR_INDEX=0` lo apaga. |
 | `WACON_PIDS` | `256` | Procesos e hilos. |
 | `WACON_TMP_SIZE` | `256m` | `/tmp` en memoria, donde se preparan los archivos multimedia. |
 | `WACON_LOG_SIZE` | `10m` | Tamaño de cada archivo de log (se guardan 3). |

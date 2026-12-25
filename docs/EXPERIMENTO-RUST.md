@@ -14,6 +14,13 @@ el top-10. Una variante WASM añadida después de sellar pasa los criterios
 1–5 (69 ms de p95) pero queda pendiente de CI en Windows: es la candidata para
 un experimento futuro, y solo como `.wasm`.
 
+> **Actualización 2026-12-25: N1 está en producción.** El índice en memoria
+> (§5.1) se implementó en `src/` con salida idéntica (top-10 100/100 y top-150
+> bit a bit a 10k y 100k). En el banco reproducible de producción, el p95 de
+> `recall()` completo pasa de 85,5 a 13,5 ms a 10k y de 713,6 a **99,2 ms** a
+> 100k, con +142,5 MB de RSS a 100k frente a +410,6 MB sin índice. Diseño,
+> invalidación, cifras y límites: [INDICE-VECTORES.md](INDICE-VECTORES.md).
+
 Todo el código del experimento vive en `experiments/rust-recall/`, fuera del
 paquete publicado (`files` en `package.json` solo incluye `dist`, `assets`,
 `skills`, `scripts/postinstall.mjs`, README y LICENSE). No se tocó código de
@@ -288,14 +295,20 @@ Lo que el experimento sí establece:
   y RW-lanes64, de los 69 ms de p95 a 100k unos 57 son FTS5 (`OR` + BM25 en
   SQLite) e hidratación de filas: trabajo dentro de SQLite.
 
-## 5. Recomendación y plan (ninguno aplicado)
+## 5. Recomendación y plan
 
-1. **Primero, la caché en memoria en JS** (fuera de este experimento: necesita
+1. **Hecho el 2026-12-25 ([INDICE-VECTORES.md](INDICE-VECTORES.md)).**
+   **Primero, la caché en memoria en JS** (fuera de este experimento: necesita
    su propia regla sellada). Es el 95 % de la mejora medida, sin dependencias ni
    artefactos. Exige invalidar o actualizar el índice en
    `insertMessage`/borrados y vale para el daemon (proceso largo). Para
    procesos de un solo uso, la carga en frío (~0,6 s a 100k) se come la ganancia
    de una consulta suelta: allí conviene seguir con N0 o cargar bajo demanda.
+   *Cómo quedó:* carga perezosa en la primera consulta semántica. Triggers
+   TEMP con función JS para las escrituras propias, `PRAGMA data_version` para
+   las de otras conexiones o procesos, y descarte del índice tras un rollback.
+   En producción solo el daemon abre la base, así que los procesos de un solo
+   uso no cargan nada. A 100k, p95 de 713,6 → 99,2 ms.
 2. **Rust solo después, y solo como `.wasm`**, si con la caché ya puesta
    hiciera falta bajar de ~100 ms de p95 en historiales de ~100k. Plan que
    mantiene cero nativos para el usuario:
